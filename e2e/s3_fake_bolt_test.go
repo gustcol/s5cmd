@@ -5,6 +5,7 @@ import (
 	"crypto/md5"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -40,6 +41,12 @@ func TestFakeServerBoltBackendReadsSurviveWrites(t *testing.T) {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
+
+			// bolt uses the page size of the system. With the 16 KiB of
+			// Apple silicon the writes go to other pages than the reader's.
+			if !tc.unchanged && os.Getpagesize() != 4096 {
+				t.Skip("the writes reach the pages of the reader only with pages of 4 KiB")
+			}
 
 			plain, err := s3bolt.NewFile(filepath.Join(t.TempDir(), "s3.boltdb"))
 			assert.NilError(t, err)
