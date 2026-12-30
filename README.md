@@ -212,6 +212,17 @@ requests to AWS. Credentials can be provided in a [variety of ways](https://docs
     s5cmd --no-sign-request ls s3://public-bucket/
     ```
 
+### Login services and `--endpoint-url`
+
+`--endpoint-url` (and `S3_ENDPOINT_URL`) is the address of S3 only. Requests to STS, SSO and SSO token refresh, made for
+assumed roles, web identity and SSO profiles, go to their usual AWS addresses. If your own server provides them, as MinIO
+does for STS, set the address for that service:
+
+```shell
+export AWS_ENDPOINT_URL_STS=https://minio.internal:9000
+# also supported: AWS_ENDPOINT_URL_SSO and AWS_ENDPOINT_URL_SSO_OIDC
+```
+
 ### TLS and HTTP protocol options
 
 ```shell

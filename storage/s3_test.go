@@ -1080,7 +1080,7 @@ func TestS3PutEncryptionRequest(t *testing.T) {
 func TestS3listObjectsV2(t *testing.T) {
 	const (
 		numObjectsToReturn = 10100
-		numObjectsToIgnore = 1127
+		numNewerObjects    = 1127
 
 		pre = "s3://bucket/key"
 	)
@@ -1091,9 +1091,8 @@ func TestS3listObjectsV2(t *testing.T) {
 	}
 
 	mapReturnObjNameToModtime := map[string]time.Time{}
-	mapIgnoreObjNameToModtime := map[string]time.Time{}
 
-	s3objs := make([]*s3.Object, 0, numObjectsToIgnore+numObjectsToReturn)
+	s3objs := make([]*s3.Object, 0, numNewerObjects+numObjectsToReturn)
 
 	for i := 0; i < numObjectsToReturn; i++ {
 		fname := fmt.Sprintf("%s/%d", pre, i)
@@ -1106,11 +1105,11 @@ func TestS3listObjectsV2(t *testing.T) {
 		})
 	}
 
-	for i := 0; i < numObjectsToIgnore; i++ {
+	for i := 0; i < numNewerObjects; i++ {
 		fname := fmt.Sprintf("%s/%d", pre, numObjectsToReturn+i)
 		later := time.Now().Add(time.Second * 10)
 
-		mapIgnoreObjNameToModtime[pre+"/"+fname] = later
+		mapReturnObjNameToModtime[pre+"/"+fname] = later
 		s3objs = append(s3objs, &s3.Object{
 			Key:          aws.String("key/" + fname),
 			LastModified: aws.Time(later),

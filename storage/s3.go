@@ -183,8 +183,6 @@ func (s *S3) listObjectVersions(ctx context.Context, url *url.URL) <-chan *Objec
 		defer close(objCh)
 		objectFound := false
 
-		var now time.Time
-
 		err := s.api.ListObjectVersionsPagesWithContext(ctx, &listInput,
 			func(p *s3.ListObjectVersionsOutput, lastPage bool) bool {
 				for _, c := range p.CommonPrefixes {
@@ -202,11 +200,6 @@ func (s *S3) listObjectVersions(ctx context.Context, url *url.URL) <-chan *Objec
 
 					objectFound = true
 				}
-				// track the instant object iteration began,
-				// so it can be used to bypass objects created after this instant
-				if now.IsZero() {
-					now = time.Now().UTC()
-				}
 
 				// iterate over all versions of the objects (except the delete markers)
 				for _, v := range p.Versions {
@@ -219,10 +212,6 @@ func (s *S3) listObjectVersions(ctx context.Context, url *url.URL) <-chan *Objec
 					}
 
 					mod := aws.TimeValue(v.LastModified).UTC()
-					if mod.After(now) {
-						objectFound = true
-						continue
-					}
 
 					var objtype os.FileMode
 					if strings.HasSuffix(key, "/") {
@@ -258,10 +247,6 @@ func (s *S3) listObjectVersions(ctx context.Context, url *url.URL) <-chan *Objec
 					}
 
 					mod := aws.TimeValue(d.LastModified).UTC()
-					if mod.After(now) {
-						objectFound = true
-						continue
-					}
 
 					var objtype os.FileMode
 					if strings.HasSuffix(key, "/") {
@@ -315,8 +300,6 @@ func (s *S3) listObjectsV2(ctx context.Context, url *url.URL) <-chan *Object {
 		defer close(objCh)
 		objectFound := false
 
-		var now time.Time
-
 		err := s.api.ListObjectsV2PagesWithContext(ctx, &listInput, func(p *s3.ListObjectsV2Output, lastPage bool) bool {
 			for _, c := range p.CommonPrefixes {
 				prefix := aws.StringValue(c.Prefix)
@@ -333,11 +316,6 @@ func (s *S3) listObjectsV2(ctx context.Context, url *url.URL) <-chan *Object {
 
 				objectFound = true
 			}
-			// track the instant object iteration began,
-			// so it can be used to bypass objects created after this instant
-			if now.IsZero() {
-				now = time.Now().UTC()
-			}
 
 			for _, c := range p.Contents {
 				key := aws.StringValue(c.Key)
@@ -346,10 +324,6 @@ func (s *S3) listObjectsV2(ctx context.Context, url *url.URL) <-chan *Object {
 				}
 
 				mod := aws.TimeValue(c.LastModified).UTC()
-				if mod.After(now) {
-					objectFound = true
-					continue
-				}
 
 				var objtype os.FileMode
 				if strings.HasSuffix(key, "/") {
@@ -407,8 +381,6 @@ func (s *S3) listObjects(ctx context.Context, url *url.URL) <-chan *Object {
 		defer close(objCh)
 		objectFound := false
 
-		var now time.Time
-
 		err := s.api.ListObjectsPagesWithContext(ctx, &listInput, func(p *s3.ListObjectsOutput, lastPage bool) bool {
 			for _, c := range p.CommonPrefixes {
 				prefix := aws.StringValue(c.Prefix)
@@ -425,11 +397,6 @@ func (s *S3) listObjects(ctx context.Context, url *url.URL) <-chan *Object {
 
 				objectFound = true
 			}
-			// track the instant object iteration began,
-			// so it can be used to bypass objects created after this instant
-			if now.IsZero() {
-				now = time.Now().UTC()
-			}
 
 			for _, c := range p.Contents {
 				key := aws.StringValue(c.Key)
@@ -438,10 +405,6 @@ func (s *S3) listObjects(ctx context.Context, url *url.URL) <-chan *Object {
 				}
 
 				mod := aws.TimeValue(c.LastModified).UTC()
-				if mod.After(now) {
-					objectFound = true
-					continue
-				}
 
 				var objtype os.FileMode
 				if strings.HasSuffix(key, "/") {
@@ -488,7 +451,9 @@ func (s *S3) Copy(ctx context.Context, from, to *url.URL, metadata Metadata) err
 	}
 
 	// SDK expects CopySource like "bucket[/key]"
-	copySource := from.EscapedPath()
+	// EscapedPath writes a space as "+", which services read as a plus sign,
+	// the name of another object. A plus sign itself is already "%2B".
+	copySource := strings.ReplaceAll(from.EscapedPath(), "+", "%20")
 
 	input := &s3.CopyObjectInput{
 		Bucket:       aws.String(to.Bucket),
@@ -617,6 +582,19 @@ func (s *S3) Get(
 	concurrency int,
 	partSize int64,
 ) (int64, error) {
+	return s.GetMatching(ctx, from, to, concurrency, partSize, "")
+}
+
+// GetMatching is Get for an object that is known to have the given ETag, which
+// may be empty. It fails if the object is replaced before it is downloaded.
+func (s *S3) GetMatching(
+	ctx context.Context,
+	from *url.URL,
+	to io.WriterAt,
+	concurrency int,
+	partSize int64,
+	etag string,
+) (int64, error) {
 	if s.dryRun {
 		return 0, nil
 	}
@@ -630,10 +608,16 @@ func (s *S3) Get(
 		input.VersionId = aws.String(from.VersionID)
 	}
 
-	return s.downloader.DownloadWithContext(ctx, to, input, func(u *s3manager.Downloader) {
+	pin := newObjectPin(etag)
+	n, err := s.downloader.DownloadWithContext(ctx, to, input, func(u *s3manager.Downloader) {
 		u.PartSize = partSize
 		u.Concurrency = concurrency
+		u.RequestOptions = append(append([]request.Option(nil), u.RequestOptions...), pin.option)
 	})
+	if errHasCode(err, errCodePreconditionFailed) {
+		err = fmt.Errorf("the object changed during the download: %w", err)
+	}
+	return n, err
 }
 
 type SelectQuery struct {
@@ -762,6 +746,9 @@ func (s *S3) Select(ctx context.Context, url *url.URL, query *SelectQuery, resul
 		return err
 	}
 
+	// ended is set before the writer is closed, so it can be read once the
+	// decoder has seen the end of the pipe.
+	var ended bool
 	go func() {
 		defer writer.Close()
 
@@ -780,23 +767,41 @@ func (s *S3) Select(ctx context.Context, url *url.URL, query *SelectQuery, resul
 				switch e := event.(type) {
 				case *s3.RecordsEvent:
 					writer.Write(e.Payload)
+				case *s3.EndEvent:
+					ended = true
 				}
 			}
 		}
 	}()
+	var decodeErr error
 	for {
 		val, err := decoder.Decode()
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
-			return err
+			decodeErr = err
+			break
 		}
 		resultCh <- val
 	}
+	// lets the writing side finish if the decoder stopped early
+	_, _ = io.Copy(io.Discard, reader)
 
-	return resp.EventStream.Reader.Err()
+	if err := resp.EventStream.Reader.Err(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// a stream that ends cleanly without the End event is a partial result
+	if !ended {
+		return errIncompleteSelect
+	}
+	return decodeErr
 }
+
+var errIncompleteSelect = errors.New("the result of the query is incomplete: the server did not send the End event")
 
 // Put is a multipart upload operation to upload resources, which implements
 // io.Reader interface, into S3 destination.
@@ -891,6 +896,9 @@ func (s *S3) Put(
 		if checksumAlg != "" {
 			// fresh state for every upload attempt, see uploadChecksumOption.
 			u.RequestOptions = append(append([]request.Option(nil), u.RequestOptions...), uploadChecksumOption(checksumAlg))
+			if u.BufferProvider != nil {
+				u.BufferProvider = hashableBuffers{u.BufferProvider}
+			}
 		}
 	}
 	_, err := s.uploader.UploadWithContext(ctx, input, uploaderOptsFn)
@@ -1000,12 +1008,28 @@ func (s *S3) Delete(ctx context.Context, url *url.URL) error {
 		},
 	}
 
-	resultch := make(chan *Object, 1)
-	defer close(resultch)
+	// doDelete sends what the server reports, which may be nothing or more
+	// than one entry, so read until it is done.
+	resultch := make(chan *Object)
+	go func() {
+		defer close(resultch)
+		s.doDelete(ctx, chunk, resultch)
+	}()
 
-	s.doDelete(ctx, chunk, resultch)
-	obj := <-resultch
-	return obj.Err
+	var (
+		reported bool
+		err      error
+	)
+	for obj := range resultch {
+		reported = true
+		if err == nil {
+			err = obj.Err
+		}
+	}
+	if !reported {
+		return fmt.Errorf("delete %v: the server did not report whether the object was deleted", url)
+	}
+	return err
 }
 
 // doDelete deletes the given keys given by chunk. Results are piggybacked via
@@ -1024,26 +1048,27 @@ func (s *S3) doDelete(ctx context.Context, chunk chunk, resultch chan *Object) {
 	// GCS does not support multi delete.
 	if IsGoogleEndpoint(s.endpointURL) {
 		for _, k := range chunk.Keys {
-			_, err := s.api.DeleteObjectWithContext(ctx, &s3.DeleteObjectInput{
-				Bucket:       aws.String(chunk.Bucket),
-				Key:          k.Key,
-				RequestPayer: s.RequestPayer(),
-			})
-			if err != nil {
-				resultch <- &Object{Err: err}
-				return
-			}
-			key := fmt.Sprintf("s3://%v/%v", chunk.Bucket, aws.StringValue(k.Key))
-			url, _ := url.New(key)
-			resultch <- &Object{URL: url}
+			s.deleteOne(ctx, chunk.Bucket, k, resultch)
 		}
 		return
 	}
 
 	bucket := chunk.Bucket
+	keys := make([]*s3.ObjectIdentifier, 0, len(chunk.Keys))
+	for _, k := range chunk.Keys {
+		if xmlCanCarry(aws.StringValue(k.Key)) {
+			keys = append(keys, k)
+			continue
+		}
+		s.deleteOne(ctx, bucket, k, resultch)
+	}
+	if len(keys) == 0 {
+		return
+	}
+
 	o, err := s.api.DeleteObjectsWithContext(ctx, &s3.DeleteObjectsInput{
 		Bucket:       aws.String(bucket),
-		Delete:       &s3.Delete{Objects: chunk.Keys},
+		Delete:       &s3.Delete{Objects: keys},
 		RequestPayer: s.RequestPayer(),
 	})
 	if err != nil {
@@ -1051,23 +1076,27 @@ func (s *S3) doDelete(ctx context.Context, chunk chunk, resultch chan *Object) {
 		return
 	}
 
-	for _, d := range o.Deleted {
-		key := fmt.Sprintf("s3://%v/%v", bucket, aws.StringValue(d.Key))
-		url, _ := url.New(key)
-		url.VersionID = aws.StringValue(d.VersionId)
-		resultch <- &Object{URL: url}
+	for _, obj := range deleteResults(bucket, keys, o) {
+		resultch <- obj
 	}
+}
 
-	for _, e := range o.Errors {
-		key := fmt.Sprintf("s3://%v/%v", bucket, aws.StringValue(e.Key))
-		url, _ := url.New(key)
-		url.VersionID = aws.StringValue(e.VersionId)
-
-		resultch <- &Object{
-			URL: url,
-			Err: fmt.Errorf("%v", aws.StringValue(e.Message)),
-		}
+// deleteOne deletes a key that cannot be part of a batch: on its own it is
+// sent in the URL, which can carry any byte.
+func (s *S3) deleteOne(ctx context.Context, bucket string, id *s3.ObjectIdentifier, resultch chan *Object) {
+	_, err := s.api.DeleteObjectWithContext(ctx, &s3.DeleteObjectInput{
+		Bucket:       aws.String(bucket),
+		Key:          id.Key,
+		VersionId:    id.VersionId,
+		RequestPayer: s.RequestPayer(),
+	})
+	u, perr := url.New(fmt.Sprintf("s3://%v/%v", bucket, aws.StringValue(id.Key)), url.WithRaw(true))
+	if perr != nil {
+		resultch <- &Object{Err: perr}
+		return
 	}
+	u.VersionID = aws.StringValue(id.VersionId)
+	resultch <- &Object{URL: u, Err: err}
 }
 
 // MultiDelete is a asynchronous removal operation for multiple objects.
@@ -1301,7 +1330,6 @@ func (sc *SessionCache) newSession(ctx context.Context, opts Options) (*session.
 		httpClient = &http.Client{Transport: probe}
 	}
 	awsCfg = awsCfg.
-		WithEndpoint(endpointURL.String()).
 		WithS3ForcePathStyle(!isVirtualHostStyle).
 		WithS3UseAccelerate(useAccelerate).
 		WithHTTPClient(httpClient).
@@ -1318,6 +1346,10 @@ func (sc *SessionCache) newSession(ctx context.Context, opts Options) (*session.
 	}
 
 	awsCfg.Retryer = newCustomRetryer(opts.MaxRetries)
+	// STS and SSO are not at the address of --endpoint-url, see below.
+	if resolver := loginResolver(); resolver != nil {
+		awsCfg.EndpointResolver = resolver
+	}
 
 	useSharedConfig := session.SharedConfigEnable
 	{
@@ -1350,6 +1382,15 @@ func (sc *SessionCache) newSession(ctx context.Context, opts Options) (*session.
 	if err != nil {
 		return nil, err
 	}
+	// --endpoint-url is for S3 only, so it is set after the session is built.
+	// The SDK creates its login clients (STS, SSO, token refresh) while
+	// building it, from a copy of the config, and they would send the login
+	// tokens to that address.
+	sess.Config.Endpoint = aws.String(endpointURL.String())
+
+	if !opts.NoSignRequest {
+		sess.Config.Credentials = safeCredentials(sess.Config.Credentials)
+	}
 	if multi != nil {
 		multi.adoptSDKTLS(probe)
 		sess.Config.HTTPClient = &http.Client{Transport: multi}
@@ -1366,6 +1407,8 @@ func (sc *SessionCache) newSession(ctx context.Context, opts Options) (*session.
 		sess.Handlers.Build.PushFront(noContentMD5)
 	}
 	sess.Handlers.Complete.PushBack(protocolLogger(opts))
+
+	sess.Handlers.Sign.PushBack(registerCredentials)
 
 	// get region of the bucket and create session accordingly. if the region
 	// is not provided, it means we want region-independent session

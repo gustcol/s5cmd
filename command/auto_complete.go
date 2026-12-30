@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode"
 
 	"github.com/peak/s5cmd/v2/storage"
 	"github.com/peak/s5cmd/v2/storage/url"
@@ -35,12 +36,11 @@ const bash = `# prepare autocompletion suggestions for s5cmd and save them to CO
 _s5cmd_cli_bash_autocomplete() {
 	if [[ "${COMP_WORDS[0]}" != "source" ]]; then
 		COMPREPLY=()
-		local opts cur cmd` +
+		local opts cur cmd prefix line` +
 	// get current word (cur) and prepare command (cmd)
 	`
 		cur="${COMP_WORDS[COMP_CWORD]}"
 		cmd="${COMP_LINE:0:$COMP_POINT}"` +
-
 	// if we want to complete the second argument and we didn't start writing
 	// yet then we should pass an empty string as another argument. Otherwise
 	// the white spaces will be discarded and the program will make suggestions
@@ -51,38 +51,53 @@ _s5cmd_cli_bash_autocomplete() {
 	`
 		[ "${COMP_LINE:COMP_POINT-1:$COMP_POINT}" == " " ] \
 			&& cmd="${cmd} ''" ` +
-
 	// execute the command with '--generate-bash-completion' flag to obtain
 	// possible completion values for current word.
 	// ps. SC2090 is not wanted.
 	`
-		opts=$($cmd --generate-bash-completion)` +
-
-	// prepare completion array with possible values and filter those do not start with cur.
-	// if no completion is found then fallback to default completion of shell.
+		opts=$(SHELL=bash $cmd --generate-bash-completion)` +
+	// The values are names taken from the server, so they are only compared and
+	// quoted. "compgen -W" must not be used: it runs the command substitutions
+	// in its word list.
 	`
-
+		prefix=${cur#[\"\']}
 		while IFS='' read -r line;
 		do
-			COMPREPLY+=("$line");
-		done \
-		< <(compgen -o bashdefault -o default -o nospace -W "${opts}" -- "${cur}")
-
+			[[ -n $line && $line == "$prefix"* && $line != *[[:cntrl:]]* ]] || continue
+			case $cur in
+			\"*) [[ $line == *[\"\\\$!]* || $line == *$'\140'* ]] && continue ;;
+			\'*) [[ $line == *[\'\\]* ]] && continue ;;
+			*[\"\']*) [[ $line == *[\"\'\\]* ]] && continue ;;
+			*) printf -v line '%q' "$line" ;;
+			esac
+			COMPREPLY+=("$line")
+		done <<< "$opts"
 		return 0
 	fi
 }
 
 # call the _s5cmd_cli_bash_autocomplete to complete s5cmd command.
-complete -o nospace -F _s5cmd_cli_bash_autocomplete s5cmd
+# Readline completes file names when there is nothing else.
+complete -o nospace -o default -F _s5cmd_cli_bash_autocomplete s5cmd
 `
 
 const pwsh = `$fn = $($MyInvocation.MyCommand.Name)
 $name = $fn -replace "(.*)\.ps1$", '$1'
 Register-ArgumentCompleter -Native -CommandName $name -ScriptBlock {
-	param($commandName, $wordToComplete, $cursorPosition)
-	$other = "$wordToComplete --generate-bash-completion"
-	Invoke-Expression $other | ForEach-Object {
-		[System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
+	param($wordToComplete, $commandAst, $cursorPosition)
+	# The line is never evaluated again, and the names are inserted quoted.
+	$words = @($commandAst.CommandElements | ForEach-Object { $_.Extent.Text.Trim([char[]](39, 34)) })
+	$bin = $words[0]
+	$rest = @($words | Select-Object -Skip 1)
+	$oldShell = $env:SHELL
+	$env:SHELL = 'pwsh'
+	try { $names = @(& $bin @rest --generate-bash-completion) } finally { $env:SHELL = $oldShell }
+	$names | ForEach-Object {
+		$text = $_
+		if ($text -notmatch '^[A-Za-z0-9_./:=+%-]+$') {
+			$text = "'" + [System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($text) + "'"
+		}
+		[System.Management.Automation.CompletionResult]::new($text, $_, 'ParameterValue', $_)
 	}
 }
 `
@@ -110,7 +125,7 @@ func getBashCompleteFn(cmd *cli.Command, isOnlyRemote, isOnlyBucket bool) func(c
 			}
 
 			shell := filepath.Base(os.Getenv("SHELL"))
-			printS3Suggestions(c, shell, client, u, arg, isOnlyBucket)
+			printS3Suggestions(c, shell, client, u, arg, isOnlyBucket, ctx.Bool("raw"))
 			return
 		}
 	}
@@ -128,11 +143,11 @@ func constantCompleteWithDefault(shell, arg string, defaultCompletions ...string
 	}
 }
 
-func printS3Suggestions(c context.Context, shell string, client *storage.S3, u *url.URL, arg string, isOnlyBucket bool) {
+func printS3Suggestions(c context.Context, shell string, client *storage.S3, u *url.URL, arg string, isOnlyBucket, raw bool) {
 	if u.Bucket == "" || (u.IsBucket() && !strings.HasSuffix(arg, "/")) || isOnlyBucket {
 		printListBuckets(c, shell, client, u, arg)
 	} else {
-		printListNURLSuggestions(c, shell, client, u, 20, arg)
+		printListNURLSuggestions(c, shell, client, u, 20, arg, raw)
 	}
 }
 
@@ -143,11 +158,14 @@ func printListBuckets(ctx context.Context, shell string, client *storage.S3, u *
 	}
 
 	for _, bucket := range buckets {
+		if !safeToSuggest(bucket.Name) {
+			continue
+		}
 		fmt.Println(formatSuggestionForShell(shell, "s3://"+bucket.Name+"/", argToBeCompleted))
 	}
 }
 
-func printListNURLSuggestions(ctx context.Context, shell string, client *storage.S3, u *url.URL, count int, argToBeCompleted string) {
+func printListNURLSuggestions(ctx context.Context, shell string, client *storage.S3, u *url.URL, count int, argToBeCompleted string, raw bool) {
 	if u.IsBucket() {
 		var err error
 		u, err = url.New(u.Absolute() + "/")
@@ -163,6 +181,9 @@ func printListNURLSuggestions(ctx context.Context, shell string, client *storage
 		}
 		if obj.Err != nil {
 			return
+		}
+		if !safeToSuggest(obj.URL.Absolute()) || (!raw && readAsWildcard(obj.URL.Absolute())) {
+			continue
 		}
 		fmt.Println(formatSuggestionForShell(shell, obj.URL.Absolute(), argToBeCompleted))
 		i++
@@ -192,6 +213,24 @@ func printAutocompletionInstructions(shell string) {
 
 	fmt.Println(instructions)
 	fmt.Println(script)
+}
+
+// safeToSuggest reports whether a name from the server may be returned. The
+// scripts printed by earlier releases expand the list or insert the names
+// unquoted, and $SHELL does not tell which shell is asking.
+func safeToSuggest(name string) bool {
+	for _, r := range name {
+		if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' || strings.ContainsRune("$`;&|<>()!{\\", r) {
+			return false
+		}
+	}
+	return true
+}
+
+// readAsWildcard reports whether the commands would take name for a pattern
+// that also matches other objects, unless --raw is given.
+func readAsWildcard(name string) bool {
+	return strings.ContainsAny(name, "*?")
 }
 
 func formatSuggestionForShell(baseShell, suggestion, argToBeCompleted string) string {

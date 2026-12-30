@@ -7,8 +7,10 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/peak/s5cmd/v2/storage/url"
+	"github.com/kballard/go-shellquote"
 	"github.com/urfave/cli/v2"
+
+	"github.com/peak/s5cmd/v2/storage/url"
 )
 
 func commandFromContext(c *cli.Context) string {
@@ -61,6 +63,25 @@ func contextValue(c *cli.Context, flagname string) []string {
 	return nil
 }
 
+// quoteArg quotes s so that the run command reads it back unchanged. It keeps
+// the double quoted form where that works. Where it does not, such as for a
+// tab, a narrow no-break space or a byte that is not valid UTF-8, it uses
+// single quotes, in which every byte stands for itself.
+func quoteArg(s string) string {
+	quoted := fmt.Sprintf("%q", s)
+	if words, err := shellquote.Split(quoted); err == nil && len(words) == 1 && words[0] == s {
+		return quoted
+	}
+	return "'" + escapeSingleQuoted(s) + "'"
+}
+
+// escapeSingleQuoted prepares s to be put between single quotes. A single
+// quote cannot appear there, so it closes them, adds an escaped quote and
+// opens them again.
+func escapeSingleQuoted(s string) string {
+	return strings.ReplaceAll(s, "'", `'\''`)
+}
+
 // generateCommand generates command string from given context, app command, default flags and urls.
 // A default flag with a nil value is omitted from the generated command, even
 // if it is set in the given context.
@@ -69,8 +90,14 @@ func generateCommand(c *cli.Context, cmd string, defaultFlags map[string]interfa
 	flagset := flag.NewFlagSet(command.Name, flag.ContinueOnError)
 
 	var args []string
+	dashed := false
 	for _, url := range urls {
-		args = append(args, fmt.Sprintf("%q", url.String()))
+		dashed = dashed || strings.HasPrefix(url.String(), "-")
+		args = append(args, quoteArg(url.String()))
+	}
+	// a local name such as "-file" must not be read as a flag.
+	if dashed {
+		args = append([]string{"--"}, args...)
 	}
 
 	flags := []string{}
@@ -78,7 +105,7 @@ func generateCommand(c *cli.Context, cmd string, defaultFlags map[string]interfa
 		if flagvalue == nil {
 			continue
 		}
-		flags = append(flags, fmt.Sprintf("--%s='%v'", flagname, flagvalue))
+		flags = append(flags, fmt.Sprintf("--%s='%s'", flagname, escapeSingleQuoted(fmt.Sprint(flagvalue))))
 	}
 
 	isDefaultFlag := func(flagname string) bool {
@@ -93,7 +120,7 @@ func generateCommand(c *cli.Context, cmd string, defaultFlags map[string]interfa
 		}
 
 		for _, flagvalue := range contextValue(c, flagname) {
-			flags = append(flags, fmt.Sprintf("--%s='%s'", flagname, flagvalue))
+			flags = append(flags, fmt.Sprintf("--%s='%s'", flagname, escapeSingleQuoted(flagvalue)))
 		}
 	}
 

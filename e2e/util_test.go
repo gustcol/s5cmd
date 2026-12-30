@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"math/rand"
+	"net/http"
 	urlpkg "net/url"
 	"os"
 	"os/exec"
@@ -202,11 +203,14 @@ func workdir(t *testing.T) (*fs.Dir, string) {
 	// testdir := fs.NewDir() tries to create a new directory which has a
 	// prefix = [test function name][operation name]
 	// e.g., prefix' = "TestCopySingleS3ObjectToLocal/cp_s3://bucket/object_file"
-	// but on windows, directories cannot contain a colon so we replace them
-	// with hyphen.
+	// but on windows, directory names cannot contain some of the characters that
+	// test names use, so we replace them with hyphens. Only the name of the
+	// temporary directory changes, not what the test works on.
 	prefix := t.Name()
 	if runtime.GOOS == "windows" {
-		prefix = strings.ReplaceAll(prefix, ":", "-")
+		prefix = strings.NewReplacer(
+			":", "-", "?", "-", "*", "-", `"`, "-", "<", "-", ">", "-", "|", "-",
+		).Replace(prefix)
 	}
 
 	testdir := fs.NewDir(t, prefix, fs.WithDir("workdir", fs.WithMode(0700)))
@@ -273,6 +277,13 @@ func s3client(t *testing.T, options storage.Options, creds *credentialCfg) *s3.S
 		WithLogLevel(awsLogLevel).
 		WithRegion(region).
 		WithS3ForcePathStyle(!isVirtualHost)
+
+	// a transport of its own: closing the server of another test closes the
+	// idle connections of the default one, which can break a request in
+	// flight. Its retry then fails, for example with BucketAlreadyExists.
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	t.Cleanup(transport.CloseIdleConnections)
+	s3Config = s3Config.WithHTTPClient(&http.Client{Transport: transport})
 
 	sess, err := session.NewSession(s3Config)
 	assert.NilError(t, err)

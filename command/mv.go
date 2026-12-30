@@ -2,6 +2,7 @@ package command
 
 import (
 	"github.com/peak/s5cmd/v2/log/stat"
+	"github.com/peak/s5cmd/v2/storage/url"
 
 	"github.com/urfave/cli/v2"
 )
@@ -46,7 +47,18 @@ func NewMoveCommand() *cli.Command {
 		Flags:              NewCopyCommandFlags(), // move and copy commands share the same flags
 		CustomHelpTemplate: moveHelpTemplate,
 		Before: func(c *cli.Context) error {
-			return NewCopyCommand().Before(c)
+			if err := NewCopyCommand().Before(c); err != nil {
+				return err
+			}
+			// the source is deleted.
+			srcurl, err := url.New(c.Args().Get(0), url.WithRaw(c.Bool("raw")))
+			if err == nil {
+				err = checkKeysUTF8(srcurl)
+			}
+			if err != nil {
+				printError(commandFromContext(c), c.Command.Name, err)
+			}
+			return err
 		},
 		Action: func(c *cli.Context) (err error) {
 			defer stat.Collect(c.Command.FullName(), &err)()

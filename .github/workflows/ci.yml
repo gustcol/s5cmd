@@ -22,7 +22,9 @@ jobs:
           - windows
 
     name: build (${{ matrix.os }}/go-${{ matrix.go-version }})
-    runs-on: ${{ matrix.os }}-latest
+    # The releases have a build for Intel Macs and one for Apple silicon, so
+    # test on both.
+    runs-on: ${{ (matrix.os == 'macos' && matrix.go-version == '1.26.x') && 'macos-15-intel' || format('{0}-latest', matrix.os) }}
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
     - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
@@ -44,7 +46,9 @@ jobs:
           - windows
 
     name: test (${{ matrix.os }}/go-${{ matrix.go-version }})
-    runs-on: ${{ matrix.os }}-latest
+    # The releases have a build for Intel Macs and one for Apple silicon, so
+    # test on both.
+    runs-on: ${{ (matrix.os == 'macos' && matrix.go-version == '1.26.x') && 'macos-15-intel' || format('{0}-latest', matrix.os) }}
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
     - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
@@ -59,7 +63,7 @@ jobs:
         docker run -d --name minio -p 45677:9000 \
           -e MINIO_ROOT_USER=minioadmin \
           -e MINIO_ROOT_PASSWORD=minioadmin \
-          quay.io/minio/minio:RELEASE.2023-07-18T17-49-40Z server /data
+          cgr.dev/chainguard/minio@sha256:a983f12acfd924339915814eac52147034055aaf58d3f1374f1f51dd4a1bc8e9 server /tmp/data
         for _ in $(seq 30); do
           curl -sf http://localhost:45677/minio/health/live && exit 0
           sleep 2
@@ -69,7 +73,18 @@ jobs:
 
     - run: make test
       env:
+        GOFLAGS: -v
         S5CMD_TEST_ENDPOINT_URL: ${{ (matrix.os == 'ubuntu') && 'http://localhost:45677' || '' }}
+
+    # Linux keeps names apart that a Mac's disk treats as one, so these cases
+    # are skipped there. Make sure that they do run here.
+    - name: Names that the disk treats as one
+      if: matrix.os == 'macos'
+      shell: bash
+      run: |
+        go test -mod=vendor -count=1 -v -run '^TestDownloadOfNamesTheDiskTreatsAsOne$' ./e2e | tee names.txt
+        if grep -e '--- SKIP' names.txt; then exit 1; fi
+        test "$(grep -c -e '^    --- PASS' names.txt)" -ge 6
 
   qa:
     strategy:

@@ -251,46 +251,59 @@ func TestPutMultipartSendsPartChecksums(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "big")
 	assert.NilError(t, os.WriteFile(path, data, 0o644))
 
-	for _, alg := range ChecksumAlgorithms {
-		alg := alg
-		t.Run(string(alg), func(t *testing.T) {
-			f := newFakeUploadServer(t)
-			file, err := os.Open(path)
-			assert.NilError(t, err)
-			defer file.Close()
-			pr := &progressReader{File: file}
+	// the SDK buffers the parts on Windows only. Run both ways everywhere.
+	providers := map[string]s3manager.ReadSeekerWriteToProvider{
+		"plain":    nil,
+		"buffered": s3manager.NewBufferedReadSeekerWriteToPool(1 << 20),
+	}
 
-			err = f.storage(t).Put(context.Background(), pr, u,
-				Metadata{ChecksumAlgorithm: string(alg)}, 3, 5<<20)
-			assert.NilError(t, err)
-			assert.Equal(t, f.rejected, 0)
-
-			// the multipart upload is created with the algorithm.
-			assert.Equal(t, f.createHdr.Get("X-Amz-Checksum-Algorithm"), string(alg))
-
-			// every part carries the checksum of its own bytes.
-			assert.Equal(t, len(f.partHeader), 3)
-			bounds := [][2]int{{0, 5 << 20}, {5 << 20, 10 << 20}, {10 << 20, 11 << 20}}
-			for i, b := range bounds {
-				want, err := HashReader(context.Background(), alg, strings.NewReader(string(data[b[0]:b[1]])))
+	for name, provider := range providers {
+		for _, alg := range ChecksumAlgorithms {
+			name, provider, alg := name, provider, alg
+			t.Run(name+"/"+string(alg), func(t *testing.T) {
+				f := newFakeUploadServer(t)
+				st := f.storage(t)
+				st.uploader.(*s3manager.Uploader).BufferProvider = provider
+				file, err := os.Open(path)
 				assert.NilError(t, err)
-				assert.Equal(t, f.partHeader[i+1].Get(checksumHeaderName(alg)), want, "part %d", i+1)
-			}
+				defer file.Close()
+				pr := &progressReader{File: file}
 
-			// and the completion lists them.
-			assert.Equal(t, len(f.completed.Parts), 3)
-			for i, p := range f.completed.Parts {
-				want, _ := HashReader(context.Background(), alg, strings.NewReader(string(data[bounds[i][0]:bounds[i][1]])))
-				got := map[ChecksumAlgorithm]string{
-					ChecksumCRC32: p.ChecksumCRC32, ChecksumCRC32C: p.ChecksumCRC32C,
-					ChecksumSHA1: p.ChecksumSHA1, ChecksumSHA256: p.ChecksumSHA256,
-				}[alg]
-				assert.Equal(t, got, want, "completed part %d", p.PartNumber)
-			}
+				err = st.Put(context.Background(), pr, u,
+					Metadata{ChecksumAlgorithm: string(alg)}, 3, 5<<20)
+				assert.NilError(t, err)
+				assert.Equal(t, f.rejected, 0)
 
-			// hashing reads are not reported as transferred bytes.
-			assert.Assert(t, pr.uncounted.Load() >= int64(len(data)), "hashing read %d bytes", pr.uncounted.Load())
-		})
+				// the multipart upload is created with the algorithm.
+				assert.Equal(t, f.createHdr.Get("X-Amz-Checksum-Algorithm"), string(alg))
+
+				// every part carries the checksum of its own bytes.
+				assert.Equal(t, len(f.partHeader), 3)
+				bounds := [][2]int{{0, 5 << 20}, {5 << 20, 10 << 20}, {10 << 20, 11 << 20}}
+				for i, b := range bounds {
+					want, err := HashReader(context.Background(), alg, strings.NewReader(string(data[b[0]:b[1]])))
+					assert.NilError(t, err)
+					assert.Equal(t, f.partHeader[i+1].Get(checksumHeaderName(alg)), want, "part %d", i+1)
+				}
+
+				// and the completion lists them.
+				assert.Equal(t, len(f.completed.Parts), 3)
+				for i, p := range f.completed.Parts {
+					want, _ := HashReader(context.Background(), alg, strings.NewReader(string(data[bounds[i][0]:bounds[i][1]])))
+					got := map[ChecksumAlgorithm]string{
+						ChecksumCRC32: p.ChecksumCRC32, ChecksumCRC32C: p.ChecksumCRC32C,
+						ChecksumSHA1: p.ChecksumSHA1, ChecksumSHA256: p.ChecksumSHA256,
+					}[alg]
+					assert.Equal(t, got, want, "completed part %d", p.PartNumber)
+				}
+
+				// hashing reads are not reported as transferred bytes.
+				assert.Assert(t, pr.uncounted.Load() >= int64(len(data)), "hashing read %d bytes", pr.uncounted.Load())
+				// over plain HTTP each part is read once to sign it and once to
+				// send it. A third read would be the hashing, shown as progress.
+				assert.Assert(t, pr.counted.Load() <= 2*int64(len(data)), "counted %d bytes", pr.counted.Load())
+			})
+		}
 	}
 }
 

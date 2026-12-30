@@ -1576,23 +1576,19 @@ func TestSyncS3BucketToS3BucketWithDeleteStorageClass(t *testing.T) {
 
 	result := icmd.RunCmd(cmd)
 
-	// the source is empty, which sync reports as an error and exits with 1,
-	// but the objects in the destination are still deleted.
+	// the source matched nothing: --delete removes nothing and the sync
+	// fails, whatever the storage class of the destination objects.
 	result.Assert(t, icmd.Expected{ExitCode: 1})
 
 	assertLines(t, result.Stderr(), map[int]compareFunc{
 		0: contains(`no object found`),
+		1: contains(`not deleting: the source matched no objects`),
 	})
-
-	assertLines(t, result.Stdout(), map[int]compareFunc{
-		0: equals(`rm %vtestfile1.txt`, dst),
-		1: equals(`rm %vtestfile2.txt`, dst),
-	}, sortInput(true))
+	assertLines(t, result.Stdout(), map[int]compareFunc{})
 
 	// assert s3 objects in destination
 	for _, sc := range dstStorageClassesAndFile {
-		err := ensureS3Object(s3client, dstbucket, sc.filename, sc.content, ensureStorageClass(sc.storageClass))
-		assertError(t, err, errS3NoSuchKey)
+		assert.Assert(t, ensureS3Object(s3client, dstbucket, sc.filename, sc.content, ensureStorageClass(sc.storageClass)))
 	}
 }
 
@@ -1629,17 +1625,18 @@ func TestSyncLocalFolderToS3BucketWithDeleteStorageClass(t *testing.T) {
 
 	result := icmd.RunCmd(cmd)
 
-	result.Assert(t, icmd.Success)
+	// the source directory is empty: --delete removes nothing and the sync
+	// fails, whatever the storage class of the destination objects.
+	result.Assert(t, icmd.Expected{ExitCode: 1})
 
-	assertLines(t, result.Stdout(), map[int]compareFunc{
-		0: equals(`rm %vtestfile1.txt`, dst),
-		1: equals(`rm %vtestfile2.txt`, dst),
-	}, sortInput(true))
+	assertLines(t, result.Stderr(), map[int]compareFunc{
+		0: contains(`not deleting: the source matched no objects`),
+	})
+	assertLines(t, result.Stdout(), map[int]compareFunc{})
 
 	// assert s3 objects in destination
 	for _, sc := range storageClassesAndFile {
-		err := ensureS3Object(s3client, bucket, sc.filename, sc.content, ensureStorageClass(sc.storageClass))
-		assertError(t, err, errS3NoSuchKey)
+		assert.Assert(t, ensureS3Object(s3client, bucket, sc.filename, sc.content, ensureStorageClass(sc.storageClass)))
 	}
 }
 
@@ -2712,8 +2709,11 @@ func TestIssue435(t *testing.T) {
 
 	createBucket(t, s3client, bucket)
 
-	// empty folder
-	folderLayout := []fs.PathOp{}
+	// one file on both sides, older locally so that it is not copied. A
+	// source that matches nothing deletes nothing, and the point here is the
+	// number of deletions.
+	old := time.Now().Add(-time.Minute)
+	folderLayout := []fs.PathOp{fs.WithFile("keep.txt", "keep", fs.WithTimestamps(old, old))}
 
 	workdir := fs.NewDir(t, "somedir", folderLayout...)
 	defer workdir.Remove()
@@ -2723,6 +2723,7 @@ func TestIssue435(t *testing.T) {
 	filenameFunc := func(i int) string { return fmt.Sprintf("file_%06d", i) }
 	contentFunc := func(i int) string { return fmt.Sprintf("file body %06d", i) }
 
+	putFile(t, s3client, bucket, "keep.txt", "keep")
 	for i := 0; i < filecount; i++ {
 		filename := filenameFunc(i)
 		content := contentFunc(i)
@@ -2738,7 +2739,10 @@ func TestIssue435(t *testing.T) {
 
 	result.Assert(t, icmd.Success)
 
-	assertLines(t, result.Stderr(), map[int]compareFunc{})
+	// --log debug explains why keep.txt is not copied
+	assertLines(t, result.Stderr(), map[int]compareFunc{
+		0: contains("object is newer or same age and object size matches"),
+	})
 
 	expected := make(map[int]compareFunc)
 	for i := 0; i < filecount; i++ {
@@ -2755,6 +2759,7 @@ func TestIssue435(t *testing.T) {
 		err := ensureS3Object(s3client, bucket, filename, content)
 		assertError(t, err, errS3NoSuchKey)
 	}
+	assert.Assert(t, ensureS3Object(s3client, bucket, "keep.txt", "keep"))
 }
 
 // sync s3://bucket/* s3://bucket/ (dest bucket is empty)
@@ -3220,4 +3225,530 @@ func TestSyncLocalToS3BucketWithDeleteAndUnreadableSourceDirectory(t *testing.T)
 	for key, c := range content {
 		assert.Assert(t, ensureS3Object(s3client, bucket, key, c))
 	}
+}
+
+// assertS3Missing fails the test unless key is gone from bucket.
+func assertS3Missing(t *testing.T, client *s3.S3, bucket, key string) {
+	t.Helper()
+	_, err := client.GetObject(&s3.GetObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)})
+	assert.Assert(t, err != nil, "expected s3://%v/%v to be deleted", bucket, key)
+}
+
+// assertS3Present fails the test unless key has the given content.
+func assertS3Present(t *testing.T, client *s3.S3, bucket, key, content string) {
+	t.Helper()
+	assert.Check(t, ensureS3Object(client, bucket, key, content), "s3://%v/%v", bucket, key)
+}
+
+// A Glacier object is part of the source, so --delete must keep its copy in
+// the destination. It is reported only when it would have to be copied.
+func TestSyncS3BucketToS3BucketWithDeleteKeepsGlacierCopies(t *testing.T) {
+	t.Parallel()
+
+	testcases := []struct {
+		name       string
+		flags      []string
+		wantErrors bool
+		wantCopied bool
+	}{
+		{name: "default", wantErrors: true},
+		{name: "ignore warnings", flags: []string{"--ignore-glacier-warnings"}},
+		{name: "force transfer", flags: []string{"--force-glacier-transfer"}, wantCopied: true},
+	}
+
+	for _, tc := range testcases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			now := time.Now()
+			timeSource := newFixedTimeSource(now)
+			s3client, s5cmd := setup(t, withTimeSource(timeSource))
+
+			srcbucket := s3BucketFromTestName(t)
+			dstbucket := s3BucketFromTestNameWithPrefix(t, "dst")
+			createBucket(t, s3client, srcbucket)
+			createBucket(t, s3client, dstbucket)
+
+			// objects with a modification time in the future are not listed,
+			// so the clock runs from the past up to now.
+			timeSource.Advance(-3 * time.Minute)
+			putFile(t, s3client, dstbucket, "newer.txt", "old")
+			putFile(t, s3client, dstbucket, "stale.txt", "stale")
+			timeSource.Advance(time.Minute)
+			putFile(t, s3client, srcbucket, "cold.txt", "cold", putStorageClass("GLACIER"))
+			putFile(t, s3client, srcbucket, "newer.txt", "newer", putStorageClass("GLACIER"))
+			putFile(t, s3client, srcbucket, "only.txt", "only", putStorageClass("GLACIER"))
+			timeSource.Advance(time.Minute)
+			putFile(t, s3client, dstbucket, "cold.txt", "cold")
+
+			src := fmt.Sprintf("s3://%v/*", srcbucket)
+			dst := fmt.Sprintf("s3://%v/", dstbucket)
+
+			args := append([]string{"sync", "--delete"}, tc.flags...)
+			args = append(args, src, dst)
+			result := icmd.RunCmd(s5cmd(args...))
+			result.Assert(t, icmd.Success)
+
+			assertS3Present(t, s3client, dstbucket, "cold.txt", "cold")
+			assertS3Missing(t, s3client, dstbucket, "stale.txt")
+
+			stderr := result.Stderr()
+			for _, key := range []string{"newer.txt", "only.txt"} {
+				msg := fmt.Sprintf("object 's3://%v/%v' is on Glacier storage", srcbucket, key)
+				assert.Check(t, strings.Contains(stderr, msg) == tc.wantErrors, "stderr: %q", stderr)
+			}
+			assert.Check(t, !strings.Contains(stderr, "cold.txt"), "stderr: %q", stderr)
+
+			if tc.wantCopied {
+				assertS3Present(t, s3client, dstbucket, "newer.txt", "newer")
+				assertS3Present(t, s3client, dstbucket, "only.txt", "only")
+			} else {
+				assertS3Present(t, s3client, dstbucket, "newer.txt", "old")
+				assertS3Missing(t, s3client, dstbucket, "only.txt")
+			}
+		})
+	}
+}
+
+const emptySourceRefusal = "not deleting: the source matched no objects"
+
+// A source that matches nothing is far more often a typo or a lost mount than
+// a wish to empty the destination.
+func TestSyncS3ToLocalWithDeleteRefusesSourceThatMatchedNothing(t *testing.T) {
+	t.Parallel()
+
+	testcases := []struct {
+		name string
+		// src is relative to a bucket that has one object, "data/file.txt",
+		// and the directory marker "marker/".
+		src string
+		// a source without a wildcard is refused before it is listed.
+		refusal string
+	}{
+		{name: "wildcard prefix typo", src: "dtaa/*", refusal: emptySourceRefusal},
+		{name: "key typo", src: "dtaa", refusal: "a directory or a wildcard"},
+		{name: "prefix without trailing slash", src: "data", refusal: "a directory or a wildcard"},
+		{name: "only a directory marker", src: "marker/*", refusal: emptySourceRefusal},
+	}
+
+	for _, tc := range testcases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			s3client, s5cmd := setup(t)
+			bucket := s3BucketFromTestName(t)
+			createBucket(t, s3client, bucket)
+			putFile(t, s3client, bucket, "data/file.txt", "data")
+			// shares the prefix of "data" without being it
+			putFile(t, s3client, bucket, "data.csv", "sibling")
+			putFile(t, s3client, bucket, "marker/", "m")
+
+			workdir := fs.NewDir(t, "dstdir", fs.WithFile("keep.txt", "keep"))
+			defer workdir.Remove()
+
+			src := fmt.Sprintf("s3://%v/%v", bucket, tc.src)
+			dst := filepath.ToSlash(workdir.Path()) + "/"
+
+			result := icmd.RunCmd(s5cmd("sync", "--delete", src, dst))
+			result.Assert(t, icmd.Expected{ExitCode: 1})
+			assert.Check(t, result.Stdout() == "", "stdout: %q", result.Stdout())
+			assert.Check(t, strings.Contains(result.Stderr(), tc.refusal), "stderr: %q", result.Stderr())
+
+			expected := fs.Expected(t, fs.WithFile("keep.txt", "keep"))
+			assert.Check(t, fs.Equal(workdir.Path(), expected))
+		})
+	}
+}
+
+func TestSyncToS3WithDeleteRefusesEmptySource(t *testing.T) {
+	t.Parallel()
+
+	testcases := []struct {
+		name string
+		src  func(srcbucket, emptyDir string) string
+		// a wildcard that matches no local file is already a listing error
+		// with its own refusal.
+		refusal string
+	}{
+		{name: "empty bucket", src: func(b, _ string) string { return "s3://" + b + "/*" }, refusal: emptySourceRefusal},
+		{name: "empty local directory", src: func(_, d string) string { return d + "/" }, refusal: emptySourceRefusal},
+		{name: "wildcard in empty local directory", src: func(_, d string) string { return d + "/*" }, refusal: "not deleting: source listing incomplete"},
+	}
+
+	for _, tc := range testcases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			s3client, s5cmd := setup(t)
+			srcbucket := s3BucketFromTestName(t)
+			dstbucket := s3BucketFromTestNameWithPrefix(t, "dst")
+			createBucket(t, s3client, srcbucket)
+			createBucket(t, s3client, dstbucket)
+			putFile(t, s3client, dstbucket, "keep.txt", "keep")
+
+			emptyDir := fs.NewDir(t, "emptysrc")
+			defer emptyDir.Remove()
+
+			src := tc.src(srcbucket, filepath.ToSlash(emptyDir.Path()))
+			dst := fmt.Sprintf("s3://%v/", dstbucket)
+
+			result := icmd.RunCmd(s5cmd("sync", "--delete", src, dst))
+			result.Assert(t, icmd.Expected{ExitCode: 1})
+			assert.Check(t, result.Stdout() == "", "stdout: %q", result.Stdout())
+			assert.Check(t, strings.Contains(result.Stderr(), tc.refusal), "stderr: %q", result.Stderr())
+			assertS3Present(t, s3client, dstbucket, "keep.txt", "keep")
+		})
+	}
+}
+
+// When there is nothing --delete would remove, an empty source is not refused.
+func TestSyncEmptyDirectoryWithDeleteToEmptyBucket(t *testing.T) {
+	t.Parallel()
+
+	s3client, s5cmd := setup(t)
+	bucket := s3BucketFromTestName(t)
+	createBucket(t, s3client, bucket)
+
+	emptyDir := fs.NewDir(t, "emptysrc")
+	defer emptyDir.Remove()
+
+	src := filepath.ToSlash(emptyDir.Path()) + "/"
+	result := icmd.RunCmd(s5cmd("sync", "--delete", src, fmt.Sprintf("s3://%v/", bucket)))
+	result.Assert(t, icmd.Success)
+}
+
+// --no-follow-symlinks leaves links out of the sync. What the destination
+// holds under their names must not look stale because of that.
+func TestSyncLocalToS3WithDeleteKeepsCopiesOfSkippedSymlinks(t *testing.T) {
+	t.Parallel()
+
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks need privileges on Windows")
+	}
+
+	for _, wildcard := range []bool{false, true} {
+		wildcard := wildcard
+		t.Run(fmt.Sprintf("wildcard=%v", wildcard), func(t *testing.T) {
+			t.Parallel()
+
+			s3client, s5cmd := setup(t)
+			bucket := s3BucketFromTestName(t)
+			createBucket(t, s3client, bucket)
+
+			target := fs.NewDir(t, "target", fs.WithFile("inner.txt", "inner"))
+			defer target.Remove()
+
+			workdir := fs.NewDir(t, "srcdir",
+				fs.WithFile("real.txt", "real"),
+				fs.WithDir("sub",
+					fs.WithFile("real.txt", "real"),
+				),
+			)
+			defer workdir.Remove()
+			assert.NilError(t, os.Symlink(target.Join("inner.txt"), workdir.Join("sub", "nested")))
+			assert.NilError(t, os.Symlink(target.Join("inner.txt"), workdir.Join("link.txt")))
+			assert.NilError(t, os.Symlink(target.Path(), workdir.Join("linkdir")))
+			assert.NilError(t, os.Symlink(target.Join("gone"), workdir.Join("dangling")))
+
+			// with a wildcard, a link that the pattern itself matches is
+			// listed like a file, so only the linked directory is skipped.
+			kept := []string{"linkdir/inner.txt", "sub/nested"}
+			if !wildcard {
+				kept = append(kept, "link.txt", "dangling")
+			}
+			for _, key := range kept {
+				putFile(t, s3client, bucket, key, "kept")
+			}
+			// names that only look like the skipped ones are still stale
+			for _, key := range []string{"stale.txt", "linkdir2/x", "sub/nested2"} {
+				putFile(t, s3client, bucket, key, "stale")
+			}
+
+			src := filepath.ToSlash(workdir.Path()) + "/"
+			if wildcard {
+				// only directories and regular files: a matched dangling link
+				// is a listing error of its own.
+				assert.NilError(t, os.Remove(workdir.Join("dangling")))
+				assert.NilError(t, os.Remove(workdir.Join("link.txt")))
+				src += "*"
+			}
+			dst := fmt.Sprintf("s3://%v/", bucket)
+
+			result := icmd.RunCmd(s5cmd("sync", "--delete", "--no-follow-symlinks", src, dst))
+			result.Assert(t, icmd.Success)
+
+			for _, key := range kept {
+				assertS3Present(t, s3client, bucket, key, "kept")
+			}
+			for _, key := range []string{"stale.txt", "linkdir2/x", "sub/nested2"} {
+				assertS3Missing(t, s3client, bucket, key)
+			}
+		})
+	}
+}
+
+// A key such as "a//b" is written to the local file "a/b". That file is the
+// copy of a source object and must not be deleted as stale.
+func TestSyncS3ToLocalWithDeleteKeepsFilesOfUncleanKeys(t *testing.T) {
+	t.Parallel()
+
+	s3client, s5cmd := setup(t, withS3Backend("mem"))
+	bucket := s3BucketFromTestName(t)
+	createBucket(t, s3client, bucket)
+	putFile(t, s3client, bucket, "a//b.txt", "double")
+	putFile(t, s3client, bucket, "c/./d.txt", "dot")
+
+	workdir := fs.NewDir(t, "dstdir", fs.WithFile("stale.txt", "stale"))
+	defer workdir.Remove()
+
+	src := fmt.Sprintf("s3://%v/*", bucket)
+	dst := filepath.ToSlash(workdir.Path()) + "/"
+
+	// the second run is the one that finds the files in the destination
+	for i := 0; i < 2; i++ {
+		result := icmd.RunCmd(s5cmd("sync", "--delete", src, dst))
+		result.Assert(t, icmd.Success)
+		assert.Check(t, !strings.Contains(result.Stdout(), "rm "+dst+"a/b.txt"), "stdout: %q", result.Stdout())
+		assert.Check(t, !strings.Contains(result.Stdout(), "rm "+dst+"c/d.txt"), "stdout: %q", result.Stdout())
+	}
+
+	expected := fs.Expected(t,
+		fs.WithDir("a", fs.WithFile("b.txt", "double", fs.MatchAnyFileMode), fs.MatchAnyFileMode),
+		fs.WithDir("c", fs.WithFile("d.txt", "dot", fs.MatchAnyFileMode), fs.MatchAnyFileMode),
+	)
+	assert.Check(t, fs.Equal(workdir.Path(), expected))
+}
+
+// Source entries that cannot be read block deletion altogether.
+func TestSyncLocalToS3WithDeleteAndUnreadableEntries(t *testing.T) {
+	t.Parallel()
+
+	if runtime.GOOS == "windows" {
+		t.Skip("permissions and symlinks differ on Windows")
+	}
+
+	testcases := []struct {
+		name   string
+		add    func(t *testing.T, dir *fs.Dir)
+		asGlob bool
+	}{
+		{name: "dangling symlink", add: func(t *testing.T, d *fs.Dir) {
+			assert.NilError(t, os.Symlink(d.Join("nowhere"), d.Join("entry")))
+		}},
+		{name: "dangling symlink matched by wildcard", asGlob: true, add: func(t *testing.T, d *fs.Dir) {
+			assert.NilError(t, os.Symlink(d.Join("nowhere"), d.Join("entry")))
+		}},
+		{name: "unreadable file", add: func(t *testing.T, d *fs.Dir) {
+			assert.NilError(t, os.WriteFile(d.Join("entry"), []byte("new content"), 0))
+		}},
+		{name: "socket", add: func(t *testing.T, d *fs.Dir) {
+			l, err := net.Listen("unix", d.Join("entry"))
+			assert.NilError(t, err)
+			t.Cleanup(func() { l.Close() })
+		}},
+	}
+
+	for _, tc := range testcases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if tc.name == "unreadable file" && os.Geteuid() == 0 {
+				t.Skip("root can read any file")
+			}
+
+			s3client, s5cmd := setup(t)
+			bucket := s3BucketFromTestName(t)
+			createBucket(t, s3client, bucket)
+			putFile(t, s3client, bucket, "entry", "previous copy")
+
+			workdir := fs.NewDir(t, "s", fs.WithFile("a.txt", "a"))
+			defer workdir.Remove()
+			tc.add(t, workdir)
+
+			src := filepath.ToSlash(workdir.Path()) + "/"
+			if tc.asGlob {
+				src += "*"
+			}
+			dst := fmt.Sprintf("s3://%v/", bucket)
+
+			result := icmd.RunCmd(s5cmd("sync", "--delete", src, dst))
+			result.Assert(t, icmd.Expected{ExitCode: 1})
+			assertS3Present(t, s3client, bucket, "entry", "previous copy")
+		})
+	}
+}
+
+// A key without a wildcard names one object, not every key it is a prefix of.
+func TestSyncSingleS3KeyIgnoresKeysSharingItsPrefix(t *testing.T) {
+	t.Parallel()
+
+	s3client, s5cmd := setup(t)
+	bucket := s3BucketFromTestName(t)
+	createBucket(t, s3client, bucket)
+	putFile(t, s3client, bucket, "src/data", "data")
+	putFile(t, s3client, bucket, "src/data.csv", "sibling")
+
+	workdir := fs.NewDir(t, "dstdir")
+	defer workdir.Remove()
+	dst := filepath.ToSlash(workdir.Path()) + "/"
+
+	result := icmd.RunCmd(s5cmd("sync", fmt.Sprintf("s3://%v/src/data", bucket), dst))
+	result.Assert(t, icmd.Success)
+	// a manifest can be compared only once
+	expected := func() fs.Manifest {
+		return fs.Expected(t, fs.WithFile("data", "data", fs.MatchAnyFileMode))
+	}
+	assert.Check(t, fs.Equal(workdir.Path(), expected()))
+
+	// neither must a key that only names a "directory"
+	putFile(t, s3client, bucket, "src/only/file.txt", "file")
+	result = icmd.RunCmd(s5cmd("sync", fmt.Sprintf("s3://%v/src/only", bucket), dst))
+	result.Assert(t, icmd.Expected{ExitCode: 1})
+	assert.Check(t, strings.Contains(result.Stderr(), "no object found"), "stderr: %q", result.Stderr())
+	assert.Check(t, fs.Equal(workdir.Path(), expected()))
+
+	// a mistyped key must not look like a successful sync
+	result = icmd.RunCmd(s5cmd("sync", fmt.Sprintf("s3://%v/src/dat", bucket), dst))
+	result.Assert(t, icmd.Expected{ExitCode: 1})
+	assert.Check(t, strings.Contains(result.Stderr(), "no object found"), "stderr: %q", result.Stderr())
+	assert.Check(t, fs.Equal(workdir.Path(), expected()))
+}
+
+// The Glacier object is not copied, but the file it was written to earlier is
+// still its copy.
+func TestSyncS3ToLocalWithDeleteKeepsFilesOfUncleanGlacierKeys(t *testing.T) {
+	t.Parallel()
+
+	s3client, s5cmd := setup(t)
+	bucket := s3BucketFromTestName(t)
+	createBucket(t, s3client, bucket)
+	putFile(t, s3client, bucket, "a//b.txt", "cold", putStorageClass("GLACIER"))
+
+	workdir := fs.NewDir(t, "dstdir", fs.WithDir("a", fs.WithFile("b.txt", "cold")))
+	defer workdir.Remove()
+
+	src := fmt.Sprintf("s3://%v/*", bucket)
+	dst := filepath.ToSlash(workdir.Path()) + "/"
+	result := icmd.RunCmd(s5cmd("sync", "--delete", src, dst))
+	result.Assert(t, icmd.Success)
+
+	assert.Check(t, result.Stdout() == "", "stdout: %q", result.Stdout())
+	expected := fs.Expected(t, fs.WithDir("a", fs.WithFile("b.txt", "cold")))
+	assert.Check(t, fs.Equal(workdir.Path(), expected))
+}
+
+// The names of skipped links must be the ones their files would have had,
+// also when the wildcard spans more than one level.
+func TestSyncLocalToS3WithDeleteKeepsCopiesOfLinksUnderDeepWildcard(t *testing.T) {
+	t.Parallel()
+
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks need privileges on Windows")
+	}
+
+	s3client, s5cmd := setup(t)
+	bucket := s3BucketFromTestName(t)
+	createBucket(t, s3client, bucket)
+
+	target := fs.NewDir(t, "target", fs.WithFile("f", "f"))
+	defer target.Remove()
+	workdir := fs.NewDir(t, "srcdir",
+		fs.WithDir("a",
+			fs.WithDir("x2", fs.WithFile("g", "g")),
+		),
+	)
+	defer workdir.Remove()
+	assert.NilError(t, os.Symlink(target.Path(), workdir.Join("a", "x1")))
+
+	putFile(t, s3client, bucket, "x1/f", "kept")
+	putFile(t, s3client, bucket, "stale.txt", "stale")
+
+	src := filepath.ToSlash(workdir.Path()) + "/*/x*"
+	dst := fmt.Sprintf("s3://%v/", bucket)
+	result := icmd.RunCmd(s5cmd("sync", "--delete", "--no-follow-symlinks", src, dst))
+	result.Assert(t, icmd.Success)
+
+	assertS3Present(t, s3client, bucket, "x1/f", "kept")
+	assertS3Present(t, s3client, bucket, "x2/g", "g")
+	assertS3Missing(t, s3client, bucket, "stale.txt")
+}
+
+// On a case insensitive file system "A.txt" and "a.txt" are one file. A link
+// stands in for that here, below the top level where the listing skips links:
+// the name the object is written to already resolves to a file the destination
+// listing has under another spelling.
+func TestSyncS3ToLocalWithDeleteKeepsFileKnownByAnotherCase(t *testing.T) {
+	t.Parallel()
+
+	if runtime.GOOS != "linux" {
+		t.Skip("needs a case sensitive file system to set up the alias")
+	}
+
+	testcases := []struct{ key, existing string }{
+		{key: "A.txt", existing: "a.txt"},
+		{key: "a.txt", existing: "A.txt"},
+		// pairs that lower case alone does not bring together
+		{key: "\u017f.txt", existing: "s.txt"},
+		{key: "\u03c2.txt", existing: "\u03c3.txt"},
+	}
+
+	for _, tc := range testcases {
+		tc := tc
+		t.Run(tc.key+" over "+tc.existing, func(t *testing.T) {
+			t.Parallel()
+
+			s3client, s5cmd := setup(t)
+			bucket := s3BucketFromTestName(t)
+			createBucket(t, s3client, bucket)
+			putFile(t, s3client, bucket, "d/"+tc.key, "new content")
+
+			workdir := fs.NewDir(t, "dstdir",
+				fs.WithDir("d",
+					fs.WithFile(tc.existing, "old"),
+					fs.WithFile("stale.txt", "stale"),
+				),
+			)
+			defer workdir.Remove()
+			assert.NilError(t, os.Symlink(workdir.Join("d", tc.existing), workdir.Join("d", tc.key)))
+
+			src := fmt.Sprintf("s3://%v/*", bucket)
+			dst := filepath.ToSlash(workdir.Path()) + "/"
+			result := icmd.RunCmd(s5cmd("sync", "--delete", src, dst))
+			result.Assert(t, icmd.Success)
+
+			assert.Check(t, !strings.Contains(result.Stdout(), "rm "+dst+"d/"+tc.existing), "stdout: %q", result.Stdout())
+			assert.Check(t, strings.Contains(result.Stdout(), "rm "+dst+"d/stale.txt"), "stdout: %q", result.Stdout())
+			_, err := os.Stat(workdir.Join("d", tc.existing))
+			assert.Check(t, err)
+		})
+	}
+}
+
+// The two listings are merged by their slash separated names. "a/b" and "aZ"
+// sort the other way round with a backslash, so on Windows this fails when a
+// listing is sorted by its native names. It can only fail on Windows: the two
+// orders are the same everywhere else.
+func TestSyncWithDeleteKeepsNamesThatSortAroundTheSeparator(t *testing.T) {
+	t.Parallel()
+
+	s3client, s5cmd := setup(t)
+	bucket := s3BucketFromTestName(t)
+	createBucket(t, s3client, bucket)
+	putFile(t, s3client, bucket, "a/b", "ab")
+	putFile(t, s3client, bucket, "aZ", "aZ")
+
+	workdir := fs.NewDir(t, "dstdir",
+		fs.WithDir("a", fs.WithFile("b", "ab")),
+		fs.WithFile("aZ", "aZ"),
+	)
+	defer workdir.Remove()
+
+	src := fmt.Sprintf("s3://%v/*", bucket)
+	dst := filepath.ToSlash(workdir.Path()) + "/"
+	result := icmd.RunCmd(s5cmd("sync", "--delete", "--size-only", src, dst))
+	result.Assert(t, icmd.Success)
+	assert.Equal(t, result.Stdout(), "")
 }

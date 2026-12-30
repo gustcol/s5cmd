@@ -727,7 +727,11 @@ func TestJoinInside(t *testing.T) {
 			unsafe bool
 		}{
 			{base: "dest", key: "NUL", unsafe: true},
-			{base: "dest", key: "a/com1.txt", unsafe: true},
+			{base: "dest", key: "a/com1", unsafe: true},
+			// Windows 11 and Server 2022 no longer treat a device name with an
+			// extension as the device. Go asks the running system, so the
+			// expectation does too.
+			{base: "dest", key: "a/com1.txt", want: "dest/a/com1.txt", unsafe: !filepath.IsLocal(`a\com1.txt`)},
 			{base: "dest", key: "a/CON", unsafe: true},
 			{base: "dest", key: "a/b.txt.", unsafe: true},
 			{base: "dest", key: "a/b.txt ", unsafe: true},

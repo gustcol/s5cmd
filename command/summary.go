@@ -16,6 +16,7 @@ import (
 	"github.com/urfave/cli/v2"
 
 	errorpkg "github.com/peak/s5cmd/v2/error"
+	"github.com/peak/s5cmd/v2/log"
 )
 
 // maxSummaryErrors is how many error messages the summary keeps. The count of
@@ -99,9 +100,9 @@ func summaryFailed(size int64, err error) {
 func summaryErrorText(err error) string {
 	var cerr *errorpkg.Error
 	if errors.As(err, &cerr) {
-		return fmt.Sprintf("%q: %s", cerr.FullCommand(), cleanupError(cerr.Err))
+		return fmt.Sprintf("%q: %s", cerr.FullCommand(), log.Redact(cleanupError(cerr.Err)))
 	}
-	return cleanupError(err)
+	return log.Redact(cleanupError(err))
 }
 
 // summarySizeHint remembers the size of an object that is going to be deleted
@@ -185,7 +186,7 @@ func (s *jobSummary) report(finished time.Time, cmdErr error) summaryReport {
 	failed := s.failed.counts()
 	if cmdErr != nil && !errorpkg.IsCancelation(cmdErr) && failed.Count == 0 {
 		failed.Count = 1
-		errs = append(errs, cleanupError(cmdErr))
+		errs = append(errs, log.Redact(cleanupError(cmdErr)))
 	}
 
 	duration := finished.Sub(s.startedAt)

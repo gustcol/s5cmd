@@ -1,4 +1,78 @@
 # Changelog
+## v2.6.1 - 2026-12-30
+
+#### Security
+- Shell completion no longer passes unsafe object names to the shell. If you installed the bash or PowerShell completion script, print it again with `s5cmd --install-completion` and replace the old one.
+- Names with shell special characters are no longer offered by completion; the commands still accept them.
+- Error messages, logs and `--summary-json` files no longer repeat credentials, tokens or signed URLs. Check logs and summary files you have kept or shared, and rotate the keys if they appear there.
+- Login requests (STS, SSO, token refresh) no longer go to the address given with `--endpoint-url`. If your own server provides STS, as MinIO can, set `AWS_ENDPOINT_URL_STS` to its address. `--no-verify-ssl` and `--ca-cert` also apply to login requests.
+
+#### Data loss fixes
+Reproduced with the v2.3.0 and v2.6.0 release binaries:
+- Every command that lists objects silently left out those with a modification time later than the clock of the machine running `s5cmd`. With a clock 2 seconds behind, `sync --delete` deleted the destination copies of new objects, and `cp`, `mv`, `rm` and `ls` skipped them, all with exit 0. An object overwritten during a long listing was left out the same way with a correct clock. Listings no longer look at the time.
+- A download could mix the old and the new content of an object, or keep only the start of the new one, and exit 0 when the object was replaced while a broken part was tried again. `mv` then deleted the object. The download fails now.
+- `cat` could print only the first part of an object and exit 0 when the connection broke during a download and the part was tried again.
+- `select` could print only part of the result and exit 0 when the response of the server ended early. A response without its End event is an error now.
+- `sync --delete s3://bucket/* "$UNSET"`, an empty destination, planned the deletion of everything under `/`.
+- `mv` of an object onto itself (`s3://b/a` to `s3://b/a`, to its own prefix such as `s3://b/`, or a wildcard into the same prefix) deleted the object and reported success. It is refused now.
+- `mv --version-id ID` copied that version and then deleted the current object. `mv` no longer accepts `--version-id`.
+- Server-side `cp`, `mv` and `sync` of a key with a space asked for the key with a plus sign instead. If that key existed too, its content was copied, and `mv` then deleted the original. Otherwise the copy failed.
+- `rm --raw` on a key with characters XML cannot carry (such as a control byte) could delete a different object instead. It now deletes only the named one.
+- `sync --delete s3://bucket/x/* "a[1]/"` deleted files in `a1/`.
+- `sync --raw --delete dir/ "s3://bucket/a?/"` deleted objects outside that prefix, such as `ab/precious.txt`.
+- `rm "a[1]/*"` deleted the files of `a1/`. `mv`, `cp` and `sync` read such a local source the same way.
+- `sync --raw --delete s3://bucket/key dir/` emptied `dir/`.
+- `sync --delete s3://bucket/file.txt dir/` deleted everything else in `dir/`.
+- `sync --delete "src/*/*" s3://bucket/` deleted the objects of a directory that could not be read.
+- `sync --delete --no-follow-symlinks` deleted the objects that correspond to a skipped linked directory.
+- `sync --exclude` overwrote excluded files and objects, for example when downloading from a prefix or with `--exclude "data/*"`.
+- `sync --delete` with a name such as one with a tab deleted the object spelled with a literal `\t` instead, although it was in the source.
+- `rm --raw` and `mv --raw` with a key that is not valid UTF-8 deleted another object.
+- `mv` of several sources to one key or file, such as `mv --flatten` of `a/x` and `b/x`, deleted both sources while only one content was left, also with `-n`. The second source now fails and stays. Reproduced to S3 and to a local directory.
+- `mv` and `cp` from S3 to a disk that treats two names as one, such as that of a Mac with keys that differ only in case or in Unicode form, wrote both to one file, and `mv` deleted both objects. The second one now fails and its object stays.
+- `mv` to a destination below its own source, such as `mv "s3://bucket/dir/*" s3://bucket/dir/old/`, could write over an object before moving it, losing its content. An object that would be written over one that is being moved now stays where it is.
+
+Found in the code, not reproduced with a release binary:
+- `sync --delete` could delete files it writes through a symlinked directory of a local destination. v2.3.0 and v2.6.0 plan these deletions; in our runs the files were written again afterwards.
+- `sync --delete` could delete the destination copy of a Glacier source object.
+- `sync --delete` could delete the local file written from a key such as `a//b` or `a/./b`, or one the file system knows under another spelling, such as another letter case.
+- `sync --delete` could plan deletions from an incomplete listing when interrupted.
+- On Windows, `sync --delete` could delete files because the two listings were sorted by different separators.
+
+#### Behavior changes
+- Empty source and destination arguments of `sync`, `cp`, `mv` and `rm` are refused.
+- `sync --delete` refuses a single object as the source.
+- `sync --delete` deletes nothing and exits with 1 when the source matched no objects. Use `rm` to empty a destination.
+- In local file names only `*` and `?` are wildcards. `[` and `\` stand for themselves.
+- `sync --exclude` and `--include` match the name relative to the source root. `--include "data/*"` used to copy nothing.
+- With `sync --delete --exclude` or `--include` and a source directory written without a trailing slash, a destination object is deleted only if it is in scope both with and without the directory name.
+- A source key without a wildcard means that object only, not every key that starts with it.
+- `sync` honors `--force-glacier-transfer` and `--ignore-glacier-warnings`.
+- An error from listing the destination of `sync` is now reported: nothing is deleted and the command exits with 1.
+- A directory or file that cannot be read while a wildcard is expanded is reported, and the command exits with 1.
+- `sync --delete` deletes nothing when a symbolic link in a local destination does not resolve on the way to a file.
+- `rm --raw` and `mv --raw` refuse keys that are not valid UTF-8.
+- `mv` refuses to move an object onto itself, and refuses `--version-id`.
+- Listings include objects created while they run. `rm` with a wildcard and `mv` from S3 to a local directory act on those too.
+- `cp` and `mv` between S3 locations read the whole listing before the first copy when the destination can be inside the source, and for every wildcard copy in a commands file. If that listing fails, nothing is copied. It takes about 390 MB of memory for a million objects.
+- Two cases that the time filter used to end: a listing of a prefix that keeps receiving objects can take very long, and a `cp` or `mv` into its own source through a second bucket name that only the server knows, such as an alias set up in a gateway, does not end. Access points and names ending in `-s3alias` are handled.
+- When the service did not confirm a delete, `rm` exited 0 and `mv` could hang. Both report an error now.
+- Completion no longer offers names that contain `*` or `?`, because the commands read them as wildcards. With `--raw` they are offered.
+
+#### Bugfixes
+- On Windows, the progress bar of an upload with `--checksum-algorithm` also counted the bytes read for the checksum. The checksums themselves were right.
+- `sync` handles names with tabs, line breaks and unusual spaces, names that start with `-`, and flag values with quotes.
+- `sync --delete` splits its deletions into commands of at most 1000 objects.
+- Fixed a data race when `run` or `sync` is canceled while still reading commands.
+- An interrupted `rm` or `cp` exited with 0 and its `--summary-json` said `"success": true` (v2.6.0). Interrupted `rm`, `cp`, `mv` and `sync` now exit with an error.
+
+#### Known behavior, not changed in this release
+- `mv` deletes the source by its name. If another program replaces the object after it was copied and before it is deleted, the new content is lost.
+- A source object whose local directory cannot be looked up, such as one with a directory name of 300 characters, stops every deletion of that `sync --delete`, on every run.
+- On Windows, a directory junction in a local destination is not resolved, because Go's `filepath.EvalSymlinks` does not follow junctions, so `sync --delete` can delete files it wrote through one. This comes from reading the Go source, it was not tried on Windows.
+- A canceled upload leaves its multipart upload in the bucket. A lifecycle rule for incomplete multipart uploads removes them.
+- `cp`, `mv` and `sync` between buckets drop `Content-Type`, `Cache-Control` and user metadata by default; pass `--metadata-directive COPY` to keep them.
+
 ## v2.6.0 - 2026-11-06
 
 #### Features
