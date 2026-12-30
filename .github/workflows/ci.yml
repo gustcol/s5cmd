@@ -69,7 +69,18 @@ jobs:
 
     - run: make test
       env:
+        GOFLAGS: -v
         S5CMD_TEST_ENDPOINT_URL: ${{ (matrix.os == 'ubuntu') && 'http://localhost:45677' || '' }}
+
+    # Linux keeps names apart that a Mac's disk treats as one, so these cases
+    # are skipped there. Make sure that they do run here.
+    - name: Names that the disk treats as one
+      if: matrix.os == 'macos'
+      shell: bash
+      run: |
+        go test -mod=vendor -count=1 -v -run '^TestDownloadOfNamesTheDiskTreatsAsOne$' ./e2e | tee names.txt
+        if grep -e '--- SKIP' names.txt; then exit 1; fi
+        test "$(grep -c -e '^    --- PASS' names.txt)" -ge 6
 
   qa:
     strategy:
