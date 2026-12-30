@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
 
 	"github.com/hashicorp/go-multierror"
 	"github.com/kballard/go-shellquote"
@@ -71,6 +72,11 @@ type Run struct {
 
 	// flags
 	numWorkers int
+
+	// generated is set when the input is written by s5cmd itself, where a
+	// quoted argument may run over several lines. A person's run file is
+	// read line by line.
+	generated bool
 }
 
 func NewRun(c *cli.Context, r io.Reader) Run {
@@ -100,20 +106,14 @@ func (r Run) Run(ctx context.Context) error {
 
 	var canceled error
 	lineno := -1
+	// pending holds the lines read so far of a generated command.
+	var pending pendingCommand
 	for line := range reader.Read() {
 		lineno++
+		// the command of this line may outlive this iteration.
+		lineNumber := lineno
 
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-
-		// skip comment lines
-		if strings.HasPrefix(line, "#") {
-			continue
-		}
-
-		fields, err := shellquote.Split(line)
+		fields, err := r.parseLine(&pending, line)
 		if err != nil {
 			return err
 		}
@@ -133,7 +133,7 @@ func (r Run) Run(ctx context.Context) error {
 
 			cmd := AppCommand(subcmd)
 			if cmd == nil {
-				err := fmt.Errorf("%q command (line: %v) not found", subcmd, lineno)
+				err := fmt.Errorf("%q command (line: %v) not found", subcmd, lineNumber)
 				printError(commandFromContext(r.c), r.c.Command.Name, err)
 				return nil
 			}
@@ -157,16 +157,89 @@ func (r Run) Run(ctx context.Context) error {
 	waiter.Wait()
 	<-errDoneCh
 
+	// the input ended inside an argument. Nothing to report when we stopped
+	// reading on purpose.
+	var rejected error
+	if pending.open && canceled == nil {
+		rejected = shellquote.UnterminatedSingleQuoteError
+		printError(commandFromContext(r.c), r.c.Command.Name, rejected)
+	}
+
 	if reader.Err() != nil {
 		printError(commandFromContext(r.c), r.c.Command.Name, reader.Err())
 	}
 
-	return multierror.Append(merrorWaiter, reader.Err(), canceled).ErrorOrNil()
+	return multierror.Append(merrorWaiter, rejected, reader.Err(), canceled).ErrorOrNil()
+}
+
+// splitCommand splits a command line into its arguments.
+var splitCommand = shellquote.Split
+
+// pendingCommand is a generated command that goes on in the next line.
+type pendingCommand struct {
+	text strings.Builder
+	// open is set while the lines read so far end inside a single quoted
+	// argument.
+	open bool
+}
+
+// parseLine returns the arguments of the command that ends with line. It
+// returns none for empty lines, comments, and lines of a command that is not
+// complete yet. The quotes are followed line by line and the command is split
+// once, when it is complete: its length is chosen by whoever named the objects.
+func (r Run) parseLine(pending *pendingCommand, line string) ([]string, error) {
+	continued := pending.open
+
+	// inside a command, an empty line or a "#" is part of an argument.
+	if !continued {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			return nil, nil
+		}
+	}
+
+	if r.generated && openSingleQuote(line, continued) {
+		pending.text.WriteString(line)
+		pending.open = true
+		return nil, nil
+	}
+
+	if continued {
+		pending.text.WriteString(line)
+		line = pending.text.String()
+		pending.text.Reset()
+		pending.open = false
+	}
+
+	return splitCommand(strings.TrimSpace(line))
+}
+
+// openSingleQuote reports whether a single quote is open at the end of line.
+// open says whether one was open at its start. It follows the rules of
+// shellquote.Split.
+func openSingleQuote(line string, open bool) bool {
+	var quote byte
+	if open {
+		quote = '\''
+	}
+	for i := 0; i < len(line); i++ {
+		switch c := line[i]; {
+		case c == '\\' && quote != '\'':
+			i++ // the next byte does not open or close anything
+		case quote == 0 && (c == '\'' || c == '"'):
+			quote = c
+		case c == quote:
+			quote = 0
+		}
+	}
+	return quote == '\''
 }
 
 // Reader is a cancelable reader.
 type Reader struct {
 	*bufio.Reader
+	// mu guards err, which Err can ask for while read is still running.
+	mu     sync.Mutex
 	err    error
 	linech chan string
 	ctx    context.Context
@@ -191,7 +264,7 @@ func (r *Reader) read() {
 	for {
 		select {
 		case <-r.ctx.Done():
-			r.err = r.ctx.Err()
+			r.setErr(r.ctx.Err())
 			return
 		default:
 			// If ReadString encounters an error before finding a delimiter,
@@ -201,21 +274,27 @@ func (r *Reader) read() {
 				select {
 				case r.linech <- line:
 				case <-r.ctx.Done():
-					r.err = r.ctx.Err()
+					r.setErr(r.ctx.Err())
 					return
 				}
 			}
 			if err != nil {
 				if err == io.EOF {
 					if errors.Is(r.ctx.Err(), context.Canceled) {
-						r.err = r.ctx.Err()
+						r.setErr(r.ctx.Err())
 					}
 					return
 				}
-				r.err = multierror.Append(r.err, err)
+				r.setErr(multierror.Append(r.Err(), err))
 			}
 		}
 	}
+}
+
+func (r *Reader) setErr(err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.err = err
 }
 
 // Read returns read-only channel to consume lines.
@@ -225,6 +304,8 @@ func (r *Reader) Read() <-chan string {
 
 // Err returns encountered errors, if any.
 func (r *Reader) Err() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	return r.err
 }
 

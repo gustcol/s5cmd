@@ -120,12 +120,16 @@ func (c Cat) Run(ctx context.Context) error {
 		return c.processObjects(ctx, client, objectChan)
 	}
 
-	_, err = client.Stat(ctx, c.src)
+	object, err := client.Stat(ctx, c.src)
 	if err != nil {
 		printError(c.fullCommand, c.op, err)
 		return err
 	}
-	return c.processSingleObject(ctx, client, c.src)
+	err = c.processSingleObject(ctx, client, c.src, object.Size, object.Etag)
+	if err != nil {
+		printError(c.fullCommand, c.op, err)
+	}
+	return err
 }
 
 func (c Cat) processObjects(ctx context.Context, client *storage.S3, objectChan <-chan *storage.Object) error {
@@ -139,7 +143,8 @@ func (c Cat) processObjects(ctx context.Context, client *storage.S3, objectChan 
 			continue
 		}
 
-		err := c.processSingleObject(ctx, client, obj.URL)
+		// the ETag of a listing may be old, the download pins its own
+		err := c.processSingleObject(ctx, client, obj.URL, obj.Size, "")
 		if err != nil {
 			printError(c.fullCommand, c.op, err)
 			return err
@@ -148,10 +153,14 @@ func (c Cat) processObjects(ctx context.Context, client *storage.S3, objectChan 
 	return nil
 }
 
-func (c Cat) processSingleObject(ctx context.Context, client *storage.S3, url *url.URL) error {
+func (c Cat) processSingleObject(ctx context.Context, client *storage.S3, url *url.URL, size int64, etag string) error {
 	buf := orderedwriter.New(os.Stdout)
-	_, err := client.Get(ctx, url, buf, c.concurrency, c.partSize)
-	return err
+	_, err := client.GetMatching(ctx, url, buf, c.concurrency, c.partSize, etag)
+	if err != nil || c.storageOpts.DryRun {
+		return err
+	}
+	// never report success for an output that is shorter than the object
+	return buf.Finish(size)
 }
 
 func validateCatCommand(c *cli.Context) error {

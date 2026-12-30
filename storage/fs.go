@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"syscall"
 
 	"github.com/karrick/godirwalk"
 	"github.com/termie/go-shutil"
@@ -17,6 +18,11 @@ import (
 // Filesystem is the Storage implementation of a local filesystem.
 type Filesystem struct {
 	dryRun bool
+
+	// OnSkippedSymlink, when set, is called by List for every symbolic link
+	// it leaves out because symlinks are not followed. All calls are made
+	// before the channel returned by List is closed.
+	OnSkippedSymlink func(*url.URL)
 }
 
 // Stat returns the Object structure describing object.
@@ -74,12 +80,11 @@ func (f *Filesystem) expandGlob(ctx context.Context, src *url.URL, followSymlink
 	go func() {
 		defer close(ch)
 
-		matchedFiles, err := filepath.Glob(src.Absolute())
-		if err != nil {
-			sendError(ctx, err, ch)
-			return
-		}
-		if len(matchedFiles) == 0 {
+		matchedFiles, globErr := glob(src.Absolute())
+		if globErr != nil {
+			// reported after what did match has been listed.
+			defer sendError(ctx, globErr, ch)
+		} else if len(matchedFiles) == 0 {
 			err := fmt.Errorf("no match found for %q", src)
 			sendError(ctx, err, ch)
 			return
@@ -115,9 +120,78 @@ func (f *Filesystem) expandGlob(ctx context.Context, src *url.URL, followSymlink
 	return ch
 }
 
+// ListDir lists what is below the directory dir, with names relative to it.
+// It is like listing "dir/*", except that the name of the directory is taken
+// literally. dir must end with a slash and be a raw URL.
+//
+// A directory that does not exist, or a name that is not a directory, holds
+// nothing. Anything that cannot be read is reported.
+func (f *Filesystem) ListDir(ctx context.Context, dir *url.URL) <-chan *Object {
+	ch := make(chan *Object)
+
+	go func() {
+		defer close(ch)
+
+		// files are written below the cleaned name, which is another
+		// directory than the given one when ".." follows a symlink.
+		root := filepath.Clean(dir.Absolute())
+
+		st, err := os.Stat(root)
+		if err != nil {
+			if !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
+				sendError(ctx, err, ch)
+			}
+			return
+		}
+		if !st.IsDir() {
+			return
+		}
+
+		entries, err := os.ReadDir(root)
+		if err != nil {
+			sendError(ctx, err, ch)
+		}
+
+		for _, entry := range entries {
+			fileurl, err := url.New(filepath.Join(root, entry.Name()), url.WithRaw(true))
+			if err != nil {
+				sendError(ctx, err, ch)
+				continue
+			}
+
+			fileurl.SetRelative(dir)
+
+			obj, err := f.Stat(ctx, fileurl)
+			if err != nil {
+				// a symlink that points nowhere, or a file that is gone.
+				var notFound *ErrGivenObjectNotFound
+				if !errors.As(err, &notFound) {
+					sendError(ctx, err, ch)
+				}
+				continue
+			}
+
+			if !obj.Type.IsDir() {
+				sendObject(ctx, obj, ch)
+				continue
+			}
+
+			walkDir(ctx, f, fileurl, false, func(obj *Object) {
+				sendObject(ctx, obj, ch)
+			})
+		}
+	}()
+	return ch
+}
+
 func walkDir(ctx context.Context, fs *Filesystem, src *url.URL, followSymlinks bool, fn func(o *Object)) {
 	//skip if symlink is pointing to a dir and --no-follow-symlink
 	if !ShouldProcessURL(src, followSymlinks) {
+		// name the link as the files below it would have been named,
+		// which for a wildcard match starts at its last element.
+		link := src.Clone()
+		link.SetRelative(src)
+		fs.skippedSymlink(link)
 		return
 	}
 	err := godirwalk.Walk(src.Absolute(), &godirwalk.Options{
@@ -136,6 +210,7 @@ func walkDir(ctx context.Context, fs *Filesystem, src *url.URL, followSymlinks b
 
 			//skip if symlink is pointing to a file and --no-follow-symlink
 			if !ShouldProcessURL(fileurl, followSymlinks) {
+				fs.skippedSymlink(fileurl)
 				return nil
 			}
 
@@ -152,6 +227,12 @@ func walkDir(ctx context.Context, fs *Filesystem, src *url.URL, followSymlinks b
 	if err != nil {
 		obj := &Object{Err: err}
 		fn(obj)
+	}
+}
+
+func (f *Filesystem) skippedSymlink(u *url.URL) {
+	if f.OnSkippedSymlink != nil {
+		f.OnSkippedSymlink(u)
 	}
 }
 

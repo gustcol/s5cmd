@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"regexp"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/hashicorp/go-multierror"
 	"github.com/urfave/cli/v2"
@@ -249,7 +250,9 @@ func (d Delete) Run(ctx context.Context) error {
 		log.Info(msg)
 	}
 
-	return multierror.Append(merrorResult, merrorObjects).ErrorOrNil()
+	// an interrupted command has not succeeded, although the cancelations
+	// of its requests are not reported one by one.
+	return multierror.Append(merrorResult, merrorObjects, ctx.Err()).ErrorOrNil()
 }
 
 // deleteKey identifies an object in the results of MultiDelete.
@@ -275,9 +278,25 @@ func newURLs(isRaw bool, versionID string, isAllVersions bool, sources ...string
 	return urls, nil
 }
 
+// checkKeysUTF8 refuses to delete keys that are not valid UTF-8. The request
+// carries them in XML, which turns each invalid byte into U+FFFD and so
+// deletes another object. Only --raw lets such a key come this far.
+func checkKeysUTF8(urls ...*url.URL) error {
+	for _, u := range urls {
+		if u.IsRemote() && !utf8.ValidString(u.Path) {
+			return fmt.Errorf("key of %q is not valid UTF-8", u.String())
+		}
+	}
+	return nil
+}
+
 func validateRMCommand(c *cli.Context) error {
 	if !c.Args().Present() {
 		return fmt.Errorf("expected at least 1 object to remove")
+	}
+
+	if err := checkNotEmpty(c.Args().Slice()...); err != nil {
+		return err
 	}
 
 	if err := validateSummaryPath(c); err != nil {
@@ -304,6 +323,10 @@ func validateRMCommand(c *cli.Context) error {
 	}
 
 	if err := checkVersioningWithGoogleEndpoint(c); err != nil {
+		return err
+	}
+
+	if err := checkKeysUTF8(srcurls...); err != nil {
 		return err
 	}
 

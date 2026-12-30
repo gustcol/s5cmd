@@ -22,16 +22,16 @@ func s3ServerEndpoint(t *testing.T, testdir *fs.Dir, loglvl, backend string, tim
 		dbpath := testdir.Join("s3.boltdb")
 		// we use boltdb as the s3 backend because listing buckets in in-memory
 		// backend is not deterministic.
-		var err error
 		var opts []s3bolt.Option
 		if timeSource != nil {
 			opts = append(opts, s3bolt.WithTimeSource(timeSource))
 		}
 
-		s3backend, err = s3bolt.NewFile(dbpath, opts...)
+		bolt, err := s3bolt.NewFile(dbpath, opts...)
 		if err != nil {
 			t.Fatal(err)
 		}
+		s3backend = &boltBackend{Backend: bolt}
 	}
 
 	var opts []gofakes3.Option
@@ -52,12 +52,12 @@ func s3ServerEndpoint(t *testing.T, testdir *fs.Dir, loglvl, backend string, tim
 		)
 	}
 	faker := gofakes3.New(s3backend, opts...)
-	var handler http.Handler = faker.Server()
+	handler := faker.Server()
 	if layer != nil {
 		layer.next = handler
 		handler = layer
 	}
-	s3srv := httptest.NewServer(handler)
+	s3srv := httptest.NewServer(literalPlus(handler))
 
 	t.Cleanup(func() {
 		s3srv.Close()
@@ -74,4 +74,15 @@ func s3ServerEndpoint(t *testing.T, testdir *fs.Dir, loglvl, backend string, tim
 		return proxyEnabledURL
 	}
 	return s3srv.URL
+}
+
+// literalPlus makes the fake as strict as real servers about the source of a
+// copy: "+" there is a plus sign, not a space.
+func literalPlus(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if source := r.Header.Get("X-Amz-Copy-Source"); source != "" {
+			r.Header.Set("X-Amz-Copy-Source", strings.ReplaceAll(source, "+", "%2B"))
+		}
+		next.ServeHTTP(w, r)
+	})
 }

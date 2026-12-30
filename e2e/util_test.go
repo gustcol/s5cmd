@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"math/rand"
+	"net/http"
 	urlpkg "net/url"
 	"os"
 	"os/exec"
@@ -273,6 +274,13 @@ func s3client(t *testing.T, options storage.Options, creds *credentialCfg) *s3.S
 		WithLogLevel(awsLogLevel).
 		WithRegion(region).
 		WithS3ForcePathStyle(!isVirtualHost)
+
+	// a transport of its own: closing the server of another test closes the
+	// idle connections of the default one, which can break a request in
+	// flight. Its retry then fails, for example with BucketAlreadyExists.
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	t.Cleanup(transport.CloseIdleConnections)
+	s3Config = s3Config.WithHTTPClient(&http.Client{Transport: transport})
 
 	sess, err := session.NewSession(s3Config)
 	assert.NilError(t, err)

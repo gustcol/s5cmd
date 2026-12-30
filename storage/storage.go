@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/lanrat/extsort"
@@ -292,5 +293,16 @@ func FromBytes(data []byte) extsort.SortType {
 // of b's in the lexicographic order.
 // It assumes that both a, and b are the instances of Object
 func Less(a, b extsort.SortType) bool {
-	return a.(Object).URL.Relative() < b.(Object).URL.Relative()
+	return lessPath(a.(Object).URL.Relative(), b.(Object).URL.Relative(), os.PathSeparator)
+}
+
+// lessPath compares two relative paths by their slash separated form, which is
+// what sync merges the listings by. A backslash separator would otherwise sort
+// differently from a slash.
+func lessPath(a, b string, separator rune) bool {
+	if separator != '/' {
+		a = strings.ReplaceAll(a, string(separator), "/")
+		b = strings.ReplaceAll(b, string(separator), "/")
+	}
+	return a < b
 }

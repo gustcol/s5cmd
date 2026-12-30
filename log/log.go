@@ -90,6 +90,7 @@ func (l *Logger) printf(level LogLevel, message Message, std *os.File) {
 }
 
 func (l *Logger) printfHelper(level LogLevel, message Message, std *os.File) {
+	message = redactMessage(message)
 	if l.json {
 		outputCh <- output{
 			message: message.JSON(),

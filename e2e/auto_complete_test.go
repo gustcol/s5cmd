@@ -200,6 +200,8 @@ func TestCompletionFlag(t *testing.T) {
 			},
 			shell: "/bin/zsh",
 		},
+		// Some completion scripts drop the backslash and would name another
+		// object, so such names are not offered.
 		{
 			name:          "cp complete keys with backslash",
 			precedingArgs: []string{"cp"},
@@ -208,24 +210,61 @@ func TestCompletionFlag(t *testing.T) {
 				`back\slash`,
 				`backback`,
 			},
-			expected: map[int]compareFunc{
-				0: equals("s3://%s/back\\slash", bucket),
-			},
-			shell: "/bin/pwsh",
+			expected: map[int]compareFunc{},
+			shell:    "/bin/pwsh",
 		},
+		// The commands read "*" and "?" as wildcards, so a completed name would
+		// stand for other objects too. They are offered only with --raw.
 		{
 			name:          "cp complete keys with asterisk",
 			precedingArgs: []string{"cp"},
 			arg:           "s3://" + bucket + "/as*",
-			remoteFiles: []string{
-				"as*terisk",
-				"as*oburiks",
-			},
+			remoteFiles:   []string{"as*terisk", "as*oburiks"},
+			expected:      map[int]compareFunc{},
+			shell:         "/bin/pwsh",
+		},
+		{
+			name:          "cp complete keys with asterisk and raw",
+			precedingArgs: []string{"cp", "--raw"},
+			arg:           "s3://" + bucket + "/as*",
+			remoteFiles:   []string{"as*terisk", "as*oburiks"},
 			expected: map[int]compareFunc{
 				0: equals("s3://%s/as*oburiks", bucket),
 				1: equals("s3://%s/as*terisk", bucket),
 			},
 			shell: "/bin/pwsh",
+		},
+		{
+			name:          "rm complete does not offer wildcard folders or keys",
+			precedingArgs: []string{"rm"},
+			arg:           "s3://" + bucket + "/",
+			remoteFiles:   []string{"a*b/file", "c?d/file", "e*", "f?", "plain/a*b"},
+			expected: map[int]compareFunc{
+				0: equals("s3://%s/plain/", bucket),
+			},
+			shell: "/bin/pwsh",
+		},
+		{
+			name:          "rm complete offers wildcard folders and keys with raw",
+			precedingArgs: []string{"rm", "--raw"},
+			arg:           "s3://" + bucket + "/",
+			remoteFiles:   []string{"a*b/file", "c?d/file", "e*", "f?", "plain/a*b"},
+			expected: map[int]compareFunc{
+				0: equals("s3://%s/a*b/", bucket),
+				1: equals("s3://%s/c?d/", bucket),
+				2: equals("s3://%s/e*", bucket),
+				3: equals("s3://%s/f?", bucket),
+				4: equals("s3://%s/plain/", bucket),
+			},
+			shell: "/bin/pwsh",
+		},
+		{
+			name:          "rm complete inside a wildcard folder",
+			precedingArgs: []string{"rm"},
+			arg:           "s3://" + bucket + "/a*b/",
+			remoteFiles:   []string{"a*b/file"},
+			expected:      map[int]compareFunc{},
+			shell:         "/bin/pwsh",
 		},
 		/*
 			Question marks and asterisk are thought to be wildcard (special charactes)

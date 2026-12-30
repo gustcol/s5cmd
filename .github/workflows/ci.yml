@@ -59,7 +59,7 @@ jobs:
         docker run -d --name minio -p 45677:9000 \
           -e MINIO_ROOT_USER=minioadmin \
           -e MINIO_ROOT_PASSWORD=minioadmin \
-          quay.io/minio/minio:RELEASE.2023-07-18T17-49-40Z server /data
+          cgr.dev/chainguard/minio@sha256:a983f12acfd924339915814eac52147034055aaf58d3f1374f1f51dd4a1bc8e9 server /tmp/data
         for _ in $(seq 30); do
           curl -sf http://localhost:45677/minio/health/live && exit 0
           sleep 2

@@ -8,6 +8,7 @@ import (
 	"mime"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -363,9 +364,34 @@ type Copy struct {
 	concurrency int
 	partSize    int64
 	storageOpts storage.Options
+
+	// inRunFile is set for a line of a run command.
+	inRunFile bool
 }
 
 // NewCopy creates Copy from cli.Context.
+// checkOwnTree refuses to move an object over one that is being moved too,
+// which happens when the destination is below the source, as in
+// mv "s3://bucket/dir/*" s3://bucket/dir/old/. The content of the other
+// object would be lost if it were written over before it was moved.
+func (c Copy) checkOwnTree(ctx context.Context, client storage.Storage, pattern, src, target *url.URL) error {
+	// an object onto itself is refused when it is copied.
+	if !pattern.IsRemote() || target.Bucket != pattern.Bucket || target.Path == src.Path || !pattern.Match(target.Path) {
+		return nil
+	}
+
+	_, err := client.Stat(ctx, target)
+	var notFound *storage.ErrGivenObjectNotFound
+	switch {
+	case errors.As(err, &notFound):
+		return nil
+	case err != nil:
+		return fmt.Errorf("not moving %q: cannot tell whether %q exists: %w", src, target, err)
+	default:
+		return fmt.Errorf("not moving %q: %q exists and is one of the objects being moved", src, target)
+	}
+}
+
 func NewCopy(c *cli.Context, deleteSource bool) (*Copy, error) {
 	// the text is only needed when an error is printed, and building it
 	// parses every flag of the command, which is expensive for a batch of
@@ -447,6 +473,7 @@ func NewCopy(c *cli.Context, deleteSource bool) (*Copy, error) {
 		dstRegion: c.String("destination-region"),
 
 		storageOpts: NewStorageOpts(c),
+		inRunFile:   inRunFile(c),
 	}, nil
 }
 
@@ -472,6 +499,10 @@ func (c Copy) Run(ctx context.Context) error {
 		return err
 	}
 
+	// a copy for checkOwnTree, made before the listing starts: matching a
+	// name writes to the URL, and the listing does that with c.src.
+	pattern := c.src.Clone()
+
 	objch, err := expandSource(ctx, client, c.followSymlinks, c.src)
 	if err != nil {
 		printError(c.fullCommand(), c.op, err)
@@ -480,6 +511,18 @@ func (c Copy) Run(ctx context.Context) error {
 
 	c.progressbar.Start()
 	defer c.progressbar.Finish()
+
+	// a copy that writes into what it lists reads the whole listing first, so
+	// that it cannot see its own output.
+	if c.mayListOwnOutput() {
+		printDebug(c.op, fmt.Errorf("the destination can be inside the source, reading the whole listing before copying"), c.src, c.dst)
+		objch, err = readListing(ctx, objch, pattern)
+		if err != nil {
+			printError(c.fullCommand(), c.op, err)
+			summaryFailed(0, err)
+			return err
+		}
+	}
 	waiter := parallel.NewWaiter()
 
 	var (
@@ -514,6 +557,11 @@ func (c Copy) Run(ctx context.Context) error {
 	if err != nil {
 		printError(c.fullCommand(), c.op, err)
 		return err
+	}
+
+	var targets *moveTargets
+	if c.deleteSource && isBatch {
+		targets = newMoveTargets(c.dst.Absolute(), c.storageOpts.DryRun)
 	}
 
 	for object := range objch {
@@ -558,6 +606,33 @@ func (c Copy) Run(ctx context.Context) error {
 
 		srcurl := object.URL
 		var task parallel.Task
+
+		if targets != nil {
+			var err error
+			if c.dst.IsRemote() {
+				target := prepareRemoteDestination(srcurl, c.dst, c.flatten, isBatch)
+				if err = targets.claimKey(srcurl, target); err == nil {
+					err = c.checkOwnTree(ctx, client, pattern, srcurl, target)
+				}
+			} else {
+				// the name prepareLocalDestination gives it.
+				name := srcurl.Base()
+				if !c.flatten {
+					name = srcurl.Relative()
+				}
+				// claim looks up and may make the directories of the name,
+				// so it is checked first.
+				if _, err = c.dst.JoinInside(name); err == nil {
+					err = targets.claim(srcurl, name)
+				}
+			}
+			if err != nil {
+				merrorObjects = multierror.Append(merrorObjects, err)
+				printError(c.fullCommand(), c.op, err)
+				summaryFailed(object.Size, err)
+				continue
+			}
+		}
 
 		if object.Size == 0 && !(srcurl.Type == c.dst.Type) {
 			obj, err := client.Stat(ctx, srcurl)
@@ -612,7 +687,9 @@ func (c Copy) Run(ctx context.Context) error {
 	waiter.Wait()
 	<-errDoneCh
 
-	return multierror.Append(merrorWaiter, merrorObjects).ErrorOrNil()
+	// an interrupted command has not succeeded, although no further work
+	// was started and that reports nothing.
+	return multierror.Append(merrorWaiter, merrorObjects, ctx.Err()).ErrorOrNil()
 }
 
 // collectCopyErrors prints and aggregates the errors of the copy tasks until
@@ -768,7 +845,12 @@ func (c Copy) doDownload(ctx context.Context, srcurl *url.URL, dsturl *url.URL) 
 
 	// the file is in place before the source is deleted: if the rename
 	// fails, the object is still the only good copy.
-	err = dstClient.Rename(file, dsturl.Absolute())
+	rename := func() error { return dstClient.Rename(file, dsturl.Absolute()) }
+	if c.storageOpts.DryRun {
+		err = rename()
+	} else {
+		err = placeDownload(srcurl, dsturl.Absolute(), c.deleteSource, rename)
+	}
 	if err != nil {
 		if dErr := dstClient.Delete(ctx, &url.URL{Path: file.Name(), Type: dsturl.Type}); dErr != nil {
 			printDebug(c.op, dErr, srcurl, dsturl)
@@ -910,6 +992,13 @@ func (c Copy) doUpload(ctx context.Context, srcurl *url.URL, dsturl *url.URL, ex
 }
 
 func (c Copy) doCopy(ctx context.Context, srcurl, dsturl *url.URL, extradata map[string]string, size int64) error {
+	// a move onto itself would end with the only copy deleted.
+	if c.deleteSource {
+		if err := c.checkNotSelfMove(ctx, srcurl, dsturl); err != nil {
+			return err
+		}
+	}
+
 	dstClient, err := storage.NewClient(ctx, dsturl, c.dstStorageOpts())
 	if err != nil {
 		return err
@@ -976,6 +1065,64 @@ func (c Copy) doCopy(ctx context.Context, srcurl, dsturl *url.URL, extradata map
 	log.Info(msg)
 
 	return nil
+}
+
+var errMoveOntoItself = errors.New("cannot move an object onto itself, deleting the source would delete the object")
+
+// mv deletes the current object, not the version it copied.
+var errMoveVersion = errors.New("mv does not accept --version-id, because it would copy one version and delete another: " +
+	"use \"cp --version-id ID SOURCE DESTINATION\", then \"rm --version-id ID SOURCE\", which deletes that version for good")
+
+// checkNotSelfMove returns an error if the source and the destination of a
+// move are the same object.
+func (c Copy) checkNotSelfMove(ctx context.Context, srcurl, dsturl *url.URL) error {
+	if !srcurl.IsRemote() || !dsturl.IsRemote() {
+		return nil
+	}
+	sameBucket := srcurl.Bucket == dsturl.Bucket
+	if sameBucket && srcurl.Path == dsturl.Path {
+		return errMoveOntoItself
+	}
+
+	// Some services treat different spellings of a key, or an access point
+	// alias and its bucket, as the same object. AWS treats different keys as
+	// different objects, so ask the service in the doubtful cases.
+	alias := isBucketAlias(srcurl.Bucket) || isBucketAlias(dsturl.Bucket)
+	if (!sameBucket && !alias) || foldKey(srcurl.Path) != foldKey(dsturl.Path) {
+		return nil
+	}
+
+	dstClient, err := storage.NewRemoteClient(ctx, dsturl, c.dstStorageOpts())
+	if err != nil {
+		return err
+	}
+	dstObj, err := statObject(ctx, dsturl, dstClient)
+	if err != nil || dstObj == nil {
+		return err
+	}
+	srcClient, err := storage.NewRemoteClient(ctx, srcurl, c.storageOpts)
+	if err != nil {
+		return err
+	}
+	srcObj, err := srcClient.Stat(ctx, srcurl)
+	if err != nil {
+		return err
+	}
+
+	if srcObj.Etag == dstObj.Etag && srcObj.Size == dstObj.Size &&
+		srcObj.ModTime != nil && dstObj.ModTime != nil && srcObj.ModTime.Equal(*dstObj.ModTime) {
+		return errMoveOntoItself
+	}
+	return nil
+}
+
+func isBucketAlias(bucket string) bool {
+	return strings.HasSuffix(bucket, "-s3alias") || strings.HasSuffix(bucket, "--ol-s3")
+}
+
+// foldKey removes the differences between keys that a service might ignore.
+func foldKey(key string) string {
+	return strings.ToLower(path.Clean("/" + key))
 }
 
 // shouldOverride function checks if the destination should be overridden if
@@ -1240,9 +1387,25 @@ func statObject(ctx context.Context, url *url.URL, client storage.Storage) (*sto
 	return obj, err
 }
 
+// checkNotEmpty refuses empty arguments. They are unset variables, and an
+// empty name is read as "/" in some places and as the current directory in
+// others.
+func checkNotEmpty(args ...string) error {
+	for _, arg := range args {
+		if arg == "" {
+			return fmt.Errorf("source and destination arguments must not be empty")
+		}
+	}
+	return nil
+}
+
 func validateCopyCommand(c *cli.Context) error {
 	if c.Args().Len() != 2 {
 		return fmt.Errorf("expected source and destination arguments")
+	}
+
+	if c.Command.Name == "mv" && c.String("version-id") != "" {
+		return errMoveVersion
 	}
 
 	if err := validateSummaryPath(c); err != nil {
@@ -1252,6 +1415,10 @@ func validateCopyCommand(c *cli.Context) error {
 	ctx := c.Context
 	src := c.Args().Get(0)
 	dst := c.Args().Get(1)
+
+	if err := checkNotEmpty(src, dst); err != nil {
+		return err
+	}
 
 	srcurl, err := url.New(src, url.WithVersion(c.String("version-id")),
 		url.WithRaw(c.Bool("raw")))
