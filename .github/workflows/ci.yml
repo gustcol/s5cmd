@@ -22,7 +22,9 @@ jobs:
           - windows
 
     name: build (${{ matrix.os }}/go-${{ matrix.go-version }})
-    runs-on: ${{ matrix.os }}-latest
+    # The releases have a build for Intel Macs and one for Apple silicon, so
+    # test on both.
+    runs-on: ${{ (matrix.os == 'macos' && matrix.go-version == '1.26.x') && 'macos-15-intel' || format('{0}-latest', matrix.os) }}
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
     - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
@@ -44,7 +46,9 @@ jobs:
           - windows
 
     name: test (${{ matrix.os }}/go-${{ matrix.go-version }})
-    runs-on: ${{ matrix.os }}-latest
+    # The releases have a build for Intel Macs and one for Apple silicon, so
+    # test on both.
+    runs-on: ${{ (matrix.os == 'macos' && matrix.go-version == '1.26.x') && 'macos-15-intel' || format('{0}-latest', matrix.os) }}
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
     - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
