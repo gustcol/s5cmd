@@ -203,11 +203,14 @@ func workdir(t *testing.T) (*fs.Dir, string) {
 	// testdir := fs.NewDir() tries to create a new directory which has a
 	// prefix = [test function name][operation name]
 	// e.g., prefix' = "TestCopySingleS3ObjectToLocal/cp_s3://bucket/object_file"
-	// but on windows, directories cannot contain a colon so we replace them
-	// with hyphen.
+	// but on windows, directory names cannot contain some of the characters that
+	// test names use, so we replace them with hyphens. Only the name of the
+	// temporary directory changes, not what the test works on.
 	prefix := t.Name()
 	if runtime.GOOS == "windows" {
-		prefix = strings.ReplaceAll(prefix, ":", "-")
+		prefix = strings.NewReplacer(
+			":", "-", "?", "-", "*", "-", `"`, "-", "<", "-", ">", "-", "|", "-",
+		).Replace(prefix)
 	}
 
 	testdir := fs.NewDir(t, prefix, fs.WithDir("workdir", fs.WithMode(0700)))

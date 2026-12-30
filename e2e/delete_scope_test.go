@@ -3,6 +3,7 @@ package e2e
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"testing"
 
@@ -110,6 +111,10 @@ func TestSyncDeleteStaysInRawS3Destination(t *testing.T) {
 // happens, nothing outside of it is deleted.
 func TestSyncDeleteRawDownloadStaysInDestination(t *testing.T) {
 	t.Parallel()
+
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows does not allow * in a file name, so there is no a*/ directory")
+	}
 
 	s3client, s5cmd := setup(t)
 	createBucket(t, s3client, "scope")

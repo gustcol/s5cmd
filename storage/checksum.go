@@ -18,6 +18,7 @@ import (
 
 	"github.com/aws/aws-sdk-go/aws/request"
 	"github.com/aws/aws-sdk-go/service/s3"
+	"github.com/aws/aws-sdk-go/service/s3/s3manager"
 )
 
 // ChecksumAlgorithm names a checksum that S3 can store with an object and
@@ -243,11 +244,32 @@ func (u uncountedSectionReader) ReadAt(p []byte, off int64) (int, error) {
 	return u.r.ReadAtNoProgress(p, off)
 }
 
+// hashableBuffers keeps the section of the file behind a buffered part within
+// reach of hashBody. The SDK buffers the parts of an upload on Windows, and
+// without this the hashing would be counted as transferred bytes there.
+type hashableBuffers struct {
+	s3manager.ReadSeekerWriteToProvider
+}
+
+func (h hashableBuffers) GetWriteTo(source io.ReadSeeker) (s3manager.ReadSeekerWriteTo, func()) {
+	buffered, cleanup := h.ReadSeekerWriteToProvider.GetWriteTo(source)
+	return bufferedPart{ReadSeekerWriteTo: buffered, source: source}, cleanup
+}
+
+type bufferedPart struct {
+	s3manager.ReadSeekerWriteTo
+	source io.ReadSeeker
+}
+
 // hashBody returns the base64 checksum of everything in body and leaves it
 // positioned at the start again.
 func hashBody(alg ChecksumAlgorithm, body io.ReadSeeker) (string, error) {
 	var src io.Reader = body
-	if sr, ok := body.(*io.SectionReader); ok {
+	section := body
+	if part, ok := body.(bufferedPart); ok {
+		section = part.source
+	}
+	if sr, ok := section.(*io.SectionReader); ok {
 		if outer, off, n := sr.Outer(); outer != nil {
 			if u, ok := outer.(uncountedReaderAt); ok {
 				src = io.NewSectionReader(uncountedSectionReader{u}, off, n)

@@ -1,6 +1,7 @@
 package e2e
 
 import (
+	"runtime"
 	"strings"
 	"testing"
 
@@ -36,26 +37,42 @@ func TestRemoteKeysMustBeUTF8(t *testing.T) {
 		{name: "cp wildcard", args: []string{"cp", wildcard, "out/"}},
 	}
 
-	for _, tc := range testcases {
-		tc := tc
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
+	// A command line on Windows is UTF-16, so an invalid byte turns into
+	// U+FFFD before s5cmd starts and names the other object on purpose. The
+	// lines of "run" reach s5cmd byte for byte on every platform.
+	vias := []string{"run"}
+	if runtime.GOOS != "windows" {
+		vias = append(vias, "args")
+	}
 
-			s3client, s5cmd := setup(t)
-			createBucket(t, s3client, bucket)
-			for _, name := range others {
-				putFile(t, s3client, bucket, name, "content")
-			}
+	for _, via := range vias {
+		for _, tc := range testcases {
+			via, tc := via, tc
+			t.Run(via+" "+tc.name, func(t *testing.T) {
+				t.Parallel()
 
-			dir := fs.NewDir(t, "utf8")
-			defer dir.Remove()
+				s3client, s5cmd := setup(t)
+				createBucket(t, s3client, bucket)
+				for _, name := range others {
+					putFile(t, s3client, bucket, name, "content")
+				}
 
-			result := icmd.RunCmd(s5cmd(tc.args...), withWorkingDir(dir))
-			result.Assert(t, icmd.Expected{ExitCode: 1})
-			assert.Assert(t, strings.Contains(result.Stderr(), "UTF-8"), result.Stderr())
+				dir := fs.NewDir(t, "utf8")
+				defer dir.Remove()
 
-			assert.DeepEqual(t, bucketKeys(t, s3client, bucket, ""), others)
-			assert.DeepEqual(t, treeNames(t, dir.Join("out")), []string(nil))
-		})
+				ops := []icmd.CmdOp{withWorkingDir(dir)}
+				cmd := s5cmd(tc.args...)
+				if via == "run" {
+					cmd = s5cmd("run")
+					ops = append(ops, icmd.WithStdin(strings.NewReader(strings.Join(tc.args, " ")+"\n")))
+				}
+				result := icmd.RunCmd(cmd, ops...)
+
+				result.Assert(t, icmd.Expected{ExitCode: 1})
+				assert.Assert(t, strings.Contains(result.Stderr(), "UTF-8"), result.Stderr())
+				assert.DeepEqual(t, bucketKeys(t, s3client, bucket, ""), others)
+				assert.DeepEqual(t, treeNames(t, dir.Join("out")), []string(nil))
+			})
+		}
 	}
 }

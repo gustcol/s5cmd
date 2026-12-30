@@ -896,6 +896,9 @@ func (s *S3) Put(
 		if checksumAlg != "" {
 			// fresh state for every upload attempt, see uploadChecksumOption.
 			u.RequestOptions = append(append([]request.Option(nil), u.RequestOptions...), uploadChecksumOption(checksumAlg))
+			if u.BufferProvider != nil {
+				u.BufferProvider = hashableBuffers{u.BufferProvider}
+			}
 		}
 	}
 	_, err := s.uploader.UploadWithContext(ctx, input, uploaderOptsFn)

@@ -60,6 +60,7 @@ Found in the code, not reproduced with a release binary:
 - Completion no longer offers names that contain `*` or `?`, because the commands read them as wildcards. With `--raw` they are offered.
 
 #### Bugfixes
+- On Windows, the progress bar of an upload with `--checksum-algorithm` also counted the bytes read for the checksum. The checksums themselves were right.
 - `sync` handles names with tabs, line breaks and unusual spaces, names that start with `-`, and flag values with quotes.
 - `sync --delete` splits its deletions into commands of at most 1000 objects.
 - Fixed a data race when `run` or `sync` is canceled while still reading commands.

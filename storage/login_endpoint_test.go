@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -100,7 +101,7 @@ role_arn = arn:aws:iam::111111111111:role/b
 source_profile = role
 
 [profile proc]
-credential_process = /bin/cat %[2]s
+credential_process = %[3]s %[2]s
 
 [profile procrole]
 role_arn = arn:aws:iam::111111111111:role/d
@@ -142,9 +143,20 @@ func TestLoginRequestsDoNotGoToTheS3Endpoint(t *testing.T) {
 					}
 				}
 				write(token, "WEB-TOKEN")
-				proc := filepath.Join(home, "proc.json")
+				// cmd.exe splits an argument at "=", which the test's own
+				// temporary directory has in its name.
+				procDir, err := os.MkdirTemp("", "proc")
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { os.RemoveAll(procDir) })
+				proc := filepath.Join(procDir, "proc.json")
+				printFile := "/bin/cat"
+				if runtime.GOOS == "windows" {
+					printFile = "type"
+				}
 				write(proc, `{"Version":1,"AccessKeyId":"AKPROC","SecretAccessKey":"procsecret"}`)
-				write(filepath.Join(home, ".aws", "config"), fmt.Sprintf(loginConfig, token, proc))
+				write(filepath.Join(home, ".aws", "config"), fmt.Sprintf(loginConfig, token, proc, printFile))
 				cache := filepath.Join(home, ".aws", "sso", "cache")
 				later := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
 				past := time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
@@ -160,6 +172,8 @@ func TestLoginRequestsDoNotGoToTheS3Endpoint(t *testing.T) {
 					t.Setenv(name, "")
 				}
 				t.Setenv("HOME", home)
+				// the SDK looks for the home directory here on Windows.
+				t.Setenv("USERPROFILE", home)
 				t.Setenv("AWS_REGION", "eu-central-1")
 				for k, v := range tc.env {
 					if v == "TOKEN" {
